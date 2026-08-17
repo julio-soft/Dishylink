@@ -7,6 +7,8 @@ import {
   menuBarThroughputLines,
   renderMenuBarThroughputPng,
   renderMenuBarThroughputRgba,
+  MENU_BAR_ICON_MAX_LOGICAL_HEIGHT,
+  MENU_BAR_LINE_LOGICAL,
   MENU_BAR_LOGICAL_HEIGHT,
 } from "./menuBarThroughput";
 
@@ -79,32 +81,43 @@ describe("menuBarThroughputLines", () => {
 });
 
 describe("menuBarThroughputIconLayout", () => {
-  it("fills a 22pt menu bar with two ~9–11pt lines on retina", () => {
+  it("keeps two Stats-sized ~7pt lines instead of filling the 22pt bar", () => {
     const retina = menuBarThroughputIconLayout(2, MENU_BAR_LOGICAL_HEIGHT);
-    expect(retina.height).toBe(44);
     expect(retina.scaleFactor).toBe(2);
-    expect(retina.fontLogical).toBeGreaterThanOrEqual(9);
-    expect(retina.fontLogical).toBeLessThanOrEqual(11);
-    expect(Number.isInteger(retina.width / retina.scaleFactor)).toBe(true);
-    // Two glyph rows plus a gap fit in the pixel canvas.
+    expect(retina.glyphScale).toBe(2);
+    expect(retina.fontLogical).toBe(MENU_BAR_LINE_LOGICAL);
+    // 14 device px/line at 2x = 7pt; stack + padding stays under 18pt, never 44px-as-points.
+    expect(retina.logicalHeight).toBeLessThanOrEqual(MENU_BAR_ICON_MAX_LOGICAL_HEIGHT);
+    expect(retina.logicalHeight).toBeGreaterThanOrEqual(14);
+    expect(retina.height).toBe(retina.logicalHeight * retina.scaleFactor);
+    expect(retina.height).toBeLessThan(44);
+    expect(Number.isInteger(retina.logicalWidth)).toBe(true);
     expect(2 * 7 * retina.glyphScale).toBeLessThanOrEqual(retina.height);
   });
 
-  it("grows the pixel canvas with scale factor, not with screen width", () => {
+  it("grows the pixel canvas with scale factor, not with screen width or bar height", () => {
     const oneX = menuBarThroughputIconLayout(1, 22);
     const twoX = menuBarThroughputIconLayout(2, 22);
     const threeX = menuBarThroughputIconLayout(3, 22);
-    expect(oneX.height).toBe(22);
-    expect(twoX.height).toBe(44);
-    expect(threeX.height).toBe(66);
-    expect(twoX.glyphScale).toBeGreaterThan(oneX.glyphScale);
+    expect(oneX.glyphScale).toBe(1);
+    expect(twoX.glyphScale).toBe(2);
+    expect(threeX.glyphScale).toBe(3);
+    expect(oneX.fontLogical).toBe(MENU_BAR_LINE_LOGICAL);
+    expect(twoX.fontLogical).toBe(MENU_BAR_LINE_LOGICAL);
+    expect(threeX.fontLogical).toBe(MENU_BAR_LINE_LOGICAL);
+    expect(twoX.height).toBe(oneX.height * 2);
+    expect(threeX.height).toBe(oneX.height * 3);
+    expect(oneX.logicalHeight).toBe(twoX.logicalHeight);
+    expect(twoX.logicalHeight).toBe(threeX.logicalHeight);
+    expect(oneX.logicalHeight).toBeLessThanOrEqual(MENU_BAR_ICON_MAX_LOGICAL_HEIGHT);
   });
 
-  it("uses a taller canvas when the menu bar itself is taller", () => {
+  it("does not grow glyphs when the menu bar itself is taller", () => {
     const compact = menuBarThroughputIconLayout(2, 22);
     const roomy = menuBarThroughputIconLayout(2, 38);
-    expect(roomy.height).toBeGreaterThan(compact.height);
-    expect(roomy.height).toBe(76);
+    expect(roomy.glyphScale).toBe(compact.glyphScale);
+    expect(roomy.height).toBe(compact.height);
+    expect(roomy.fontLogical).toBe(compact.fontLogical);
   });
 });
 

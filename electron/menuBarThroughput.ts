@@ -5,7 +5,8 @@
 //
 // macOS: Tray.setTitle() is a single line, and a padded "↓39Kb/s ↑159Kb/s" ate the
 // menu bar. The tray image is a two-line template bitmap instead (download over
-// upload), scaled to the menu-bar height and the display's scale factor.
+// upload). Glyphs stay Stats-sized (~7pt/line) and follow the display's scale
+// factor for crisp pixels; they do not grow to fill the 22pt bar.
 
 import { crc32, deflateSync } from "node:zlib";
 
@@ -41,13 +42,19 @@ export function menuBarThroughputLines(
   return { down: `↓${formatMenuBarRate(downBps)}`, up: `↑${formatMenuBarRate(upBps)}` };
 }
 
-/** Typical macOS menu-bar content height in logical points. */
-export const MENU_BAR_LOGICAL_HEIGHT = 22;
-
 // 5×7 glyphs: the character set formatMenuBarRate can emit, plus the arrows.
 const FONT_W = 5;
 const FONT_H = 7;
 const LETTER_GAP = 1;
+
+/** Typical macOS menu-bar content height in logical points. */
+export const MENU_BAR_LOGICAL_HEIGHT = 22;
+/** One 5×7 glyph line, in logical points — Stats-like, not filling the bar. */
+export const MENU_BAR_LINE_LOGICAL = FONT_H;
+/** Cap so a line never exceeds this, even on odd scale factors. */
+const MAX_LINE_LOGICAL = 8;
+/** Whole two-line tray image stays at or under this, centered in the 22pt bar. */
+export const MENU_BAR_ICON_MAX_LOGICAL_HEIGHT = 18;
 // Longest compact rate (arrow included): ↓ + "1000.0Mb/s". The tray canvas is
 // this wide so the icon doesn't jump as the numbers swing through K/M/G.
 const WIDEST_LINE = `↓${formatMenuBarRate(999_999_999)}`;
@@ -77,32 +84,42 @@ const GLYPHS: Record<string, readonly number[]> = {
 export interface MenuBarThroughputIconLayout {
   /** Copied from the display so nativeImage reports the right logical size. */
   scaleFactor: number;
-  /** Device-pixel canvas. Height matches the menu bar; width is the widest line. */
+  /** Device-pixel canvas. Width is the widest line; height is the text stack, not the bar. */
   width: number;
   height: number;
   /** Nearest-neighbor scale of the 5×7 glyphs. */
   glyphScale: number;
-  /** Glyph height in logical points — about 9–11 on a retina 22pt bar. */
+  /** Glyph height in logical points — ~7 on 1x/2x/3x, never the old fill-the-bar 10.5. */
   fontLogical: number;
+  /** width/height in points — what tray/NSImage must report, never the pixel canvas. */
+  logicalWidth: number;
+  logicalHeight: number;
 }
 
 /**
  * Size the two-line tray image for a display. `scaleFactor` is the retina
- * multiplier (1, 2, 3); `menuBarHeightLogical` is the bar's point height
- * (typically 22). Glyphs grow with both so two lines fill the bar without
- * overflowing it — they do not grow with the screen's pixel width, which would
- * make a 5K iMac's readout huge.
+ * multiplier (1, 2, 3); `menuBarHeightLogical` only caps the canvas so it
+ * cannot exceed the bar. Glyphs stay ~7 logical points per line (Stats-like)
+ * and scale only for crisp pixels — they do not grow with screen width or
+ * fill the 22pt menu bar (that used to yield glyphScale 3 on 2x = 10.5pt).
  */
 export function menuBarThroughputIconLayout(
   scaleFactor: number,
   menuBarHeightLogical = MENU_BAR_LOGICAL_HEIGHT,
 ): MenuBarThroughputIconLayout {
   const scale = Math.max(1, scaleFactor);
-  const barH = Math.max(MENU_BAR_LOGICAL_HEIGHT, menuBarHeightLogical);
-  const height = Math.max(1, Math.round(barH * scale));
-  // One pixel-ish gap between the lines; remaining space is vertical centering.
+  // Integer nearest-neighbor: 1x→1, 2x→2, 3x→3 so each line stays ~7pt.
+  let glyphScale = Math.max(1, Math.round(scale));
+  const maxGlyphScale = Math.max(1, Math.floor((MAX_LINE_LOGICAL * scale) / FONT_H));
+  glyphScale = Math.min(glyphScale, maxGlyphScale);
   const gap = Math.max(1, Math.round(scale));
-  const glyphScale = Math.max(1, Math.floor((height - gap) / (2 * FONT_H)));
+  const padY = Math.max(1, Math.round(scale));
+  const contentH = 2 * FONT_H * glyphScale + gap;
+  const maxLogicalH = Math.min(
+    MENU_BAR_ICON_MAX_LOGICAL_HEIGHT,
+    Math.max(1, menuBarHeightLogical),
+  );
+  const height = Math.min(contentH + 2 * padY, Math.max(1, Math.round(maxLogicalH * scale)));
   const advance = (FONT_W + LETTER_GAP) * glyphScale;
   const padX = glyphScale;
   const linePx = WIDEST_LINE.length * advance - LETTER_GAP * glyphScale;
@@ -114,6 +131,8 @@ export function menuBarThroughputIconLayout(
     height,
     glyphScale,
     fontLogical: (FONT_H * glyphScale) / scale,
+    logicalWidth: width / scale,
+    logicalHeight: height / scale,
   };
 }
 

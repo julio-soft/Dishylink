@@ -52,6 +52,7 @@ import {
   menuBarThroughputLines,
   renderMenuBarThroughputPng,
   MENU_BAR_LOGICAL_HEIGHT,
+  type MenuBarThroughputIconLayout,
 } from "./menuBarThroughput";
 import {
   showThroughputWidget,
@@ -308,6 +309,62 @@ function clearDarwinThroughputIcon(): void {
   tray.setToolTip("Dishylink");
 }
 
+/** @2x / @3x filename tag Electron uses to mark a retina bitmap. */
+function retinaScaleTag(scale: number): string {
+  if (scale <= 1) return "";
+  const n = Number.isInteger(scale) ? String(scale) : String(Math.round(scale * 100) / 100);
+  return `@${n}x`;
+}
+
+/**
+ * True when NativeImage's DIP size matches the layout. If scaleFactor was
+ * ignored, getSize() equals the pixel canvas (e.g. 34px shown as 34pt).
+ */
+function trayImageMatchesLayout(image: NativeImage, layout: MenuBarThroughputIconLayout): boolean {
+  if (image.isEmpty() || !image.isTemplateImage()) return false;
+  const size = image.getSize(layout.scaleFactor);
+  const factors = image.getScaleFactors();
+  const heightOk = Math.abs(size.height - layout.logicalHeight) <= 1;
+  const notPixelAsPoint = layout.scaleFactor <= 1 || size.height < layout.height - 1;
+  const scaleOk = factors.some((f) => Math.abs(f - layout.scaleFactor) < 0.05);
+  return heightOk && notPixelAsPoint && scaleOk;
+}
+
+/**
+ * Build a template tray image whose logical height is the layout's points
+ * (~17pt), never the PNG's device pixels (34px at 2x must not become 34pt).
+ * addRepresentation is the explicit @Nx path; a Template@2x.png file is how
+ * macOS itself marks retina menu-bar bitmaps if that is ignored.
+ */
+function nativeImageFromThroughputPng(
+  png: Buffer,
+  layout: MenuBarThroughputIconLayout,
+): NativeImage {
+  const { scaleFactor, logicalWidth, logicalHeight } = layout;
+  const fromRep = nativeImage.createEmpty();
+  fromRep.addRepresentation({ scaleFactor, buffer: png });
+  fromRep.setTemplateImage(true);
+  if (trayImageMatchesLayout(fromRep, layout)) return fromRep;
+
+  const fromBuffer = nativeImage.createFromBuffer(png, { scaleFactor });
+  fromBuffer.setTemplateImage(true);
+  if (trayImageMatchesLayout(fromBuffer, layout)) return fromBuffer;
+
+  const file = join(app.getPath("temp"), `dishylinkThroughputTemplate${retinaScaleTag(scaleFactor)}.png`);
+  writeFileSync(file, png);
+  const fromFile = nativeImage.createFromPath(file);
+  fromFile.setTemplateImage(true);
+  if (trayImageMatchesLayout(fromFile, layout)) return fromFile;
+
+  // Last resort: force DIP size so a retina PNG cannot occupy 2× the menu bar.
+  const forced = fromFile.resize({
+    width: Math.round(logicalWidth),
+    height: Math.round(logicalHeight),
+  });
+  forced.setTemplateImage(true);
+  return forced;
+}
+
 /**
  * Paint the two-line ↓/↑ template image into the macOS tray. setTitle is a
  * single line and was too wide; the image is empty-title so only the bitmap
@@ -321,8 +378,7 @@ function paintDarwinThroughputIcon(downBps: number, upBps: number): void {
   const key = `${lines.down}|${lines.up}|${layout.width}x${layout.height}x${layout.glyphScale}`;
   if (key === lastDarwinThroughputIconKey) return;
   const png = renderMenuBarThroughputPng(downBps, upBps, layout);
-  const image = nativeImage.createFromBuffer(png, { scaleFactor: layout.scaleFactor });
-  image.setTemplateImage(true);
+  const image = nativeImageFromThroughputPng(png, layout);
   if (image.isEmpty()) {
     clearDarwinThroughputIcon();
     return;
