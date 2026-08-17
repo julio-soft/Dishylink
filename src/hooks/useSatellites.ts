@@ -9,10 +9,7 @@
 import { useEffect, useRef, useState, useCallback } from "react";
 import type { DishObstructionMapJson } from "@core/dishClient";
 import type { DishModel } from "../lib/dishMesh";
-import {
-  resolveObstructionFrame,
-  skyDirectionToGrid,
-} from "../components/obstruction/obstructionFrame";
+import { pickServingCandidate } from "../components/satellite/servingCandidate";
 import {
   loadStarlinkTles,
   StarlinkTracker,
@@ -51,6 +48,9 @@ export interface SatelliteStats {
   inViewCount: number;
   serviceableCount: number;
   servingCandidate: SatelliteSky | null;
+  /** True when the beam names a sat that sits in a red cell because nothing
+   *  clear was in view. The view dims the beam rather than looking certain. */
+  servingThroughObstruction: boolean;
   forecastMinServiceable30m: number | null;
   constellationSize: number;
 }
@@ -71,53 +71,10 @@ const EMPTY_STATS: SatelliteStats = {
   inViewCount: 0,
   serviceableCount: 0,
   servingCandidate: null,
+  servingThroughObstruction: false,
   forecastMinServiceable30m: null,
   constellationSize: 0,
 };
-
-/** Is the sky cell toward this az/el clear according to the dish's map? */
-function isUnobstructed(
-  sky: SatelliteSky,
-  obstructionMap: DishObstructionMapJson | null,
-  dishModel: DishModel,
-  boresightAzimuthDeg: number,
-): boolean {
-  const grid = obstructionMap?.snr;
-  if (!grid || grid.length === 0) return true;
-  const gridSize = obstructionMap.numRows ?? Math.round(Math.sqrt(grid.length));
-  const maxThetaDeg = obstructionMap.maxThetaDeg ?? 80;
-  const radialFraction = (90 - sky.elevationDeg) / maxThetaDeg;
-  if (radialFraction > 1) return false;
-  const frame = resolveObstructionFrame(obstructionMap.mapReferenceFrame, dishModel);
-  const { row, col } = skyDirectionToGrid(
-    sky.azimuthDeg,
-    radialFraction,
-    gridSize,
-    frame,
-    boresightAzimuthDeg,
-  );
-  const fractionUsable = grid[row * gridSize + col];
-  return fractionUsable === undefined || fractionUsable < 0 || 1 - fractionUsable <= 0.05;
-}
-
-function pickServingCandidate(
-  inView: SatelliteSky[],
-  obstructionMap: DishObstructionMapJson | null,
-  dishModel: DishModel,
-  boresightAzimuthDeg: number,
-): SatelliteSky | null {
-  let bestUnobstructed: SatelliteSky | null = null;
-  for (const sky of inView) {
-    if (sky.elevationDeg < SERVING_ELEVATION_FLOOR_DEG) break; // sorted by elevation
-    if (isUnobstructed(sky, obstructionMap, dishModel, boresightAzimuthDeg)) {
-      bestUnobstructed = sky;
-      break;
-    }
-  }
-  return (
-    bestUnobstructed ?? (inView[0]?.elevationDeg >= SERVING_ELEVATION_FLOOR_DEG ? inView[0] : null)
-  );
-}
 
 export function useSatellites(
   observerLocation: ObserverLocation | null,
@@ -171,7 +128,7 @@ export function useSatellites(
         const updateStats = () => {
           const inView = tracker.finePass();
           const lookup = lookupRef.current;
-          const servingCandidate = pickServingCandidate(
+          const pick = pickServingCandidate(
             inView,
             lookup.obstructionMap,
             lookup.dishModel,
@@ -183,7 +140,8 @@ export function useSatellites(
             serviceableCount: inView.filter(
               (sky) => sky.elevationDeg >= SERVING_ELEVATION_FLOOR_DEG,
             ).length,
-            servingCandidate,
+            servingCandidate: pick?.sky ?? null,
+            servingThroughObstruction: pick?.throughObstruction ?? false,
             constellationSize: tracker.constellationSize,
           }));
         };

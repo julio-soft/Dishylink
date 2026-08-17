@@ -46,8 +46,9 @@ export interface SkyScene {
   setTrimUnmapped(trim: boolean): void;
   /** Imperative sampler from the satellite feed; null while it is not active. */
   setSampler(sample: (() => SatelliteSky[]) | null): void;
-  /** The likely serving satellite, drawn with a beam from the dish. */
-  setServing(sky: SatelliteSky | null): void;
+  /** The likely serving satellite, drawn with a beam from the dish.
+   *  `throughObstruction` dims the beam: we had to name a sat in a red cell. */
+  setServing(sky: SatelliteSky | null, throughObstruction?: boolean): void;
   /**
    * Anchors DOM elements to satellites: each entry is reported its subject's
    * screen position every frame, so labels track without a React render per frame.
@@ -225,6 +226,7 @@ export function createSkyScene(
   let satelliteCount = 0;
   /** Who to draw the beam to. Its position is re-read every frame, not stored. */
   let servingName: string | null = null;
+  let beamThroughObstruction = false;
   let beamTarget: [number, number, number] | null = null;
   /** This frame's satellites and their world positions, kept for picking and labels. */
   let frameSky: SatelliteSky[] = [];
@@ -396,6 +398,7 @@ export function createSkyScene(
     gl.bufferSubData(gl.ARRAY_BUFFER, 0, beamVerts);
     gl.useProgram(beamProgram);
     gl.uniformMatrix4fv(gl.getUniformLocation(beamProgram, "uMvp"), false, mvp);
+    gl.uniform1f(gl.getUniformLocation(beamProgram, "uGain"), beamThroughObstruction ? 0.28 : 1);
     const aPos = gl.getAttribLocation(beamProgram, "aPos");
     const aAcross = gl.getAttribLocation(beamProgram, "aAcross");
     const aAlong = gl.getAttribLocation(beamProgram, "aAlong");
@@ -777,8 +780,9 @@ export function createSkyScene(
     setSampler(sample) {
       sampleSatellites = sample;
     },
-    setServing(sky) {
+    setServing(sky, throughObstruction = false) {
       servingName = sky?.name ?? null;
+      beamThroughObstruction = throughObstruction === true;
       if (!sky) beamTarget = null;
     },
     setTrackers(next) {

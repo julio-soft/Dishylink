@@ -125,7 +125,11 @@ export function ObstructionStats({
                 ? `${stats.servingCandidate.name} · ${stats.servingCandidate.elevationDeg.toFixed(0)}° el · ${stats.servingCandidate.rangeKm.toFixed(0)} km`
                 : "none above 25°"
             }
-            tip='Our best guess at the satellite your dish is talking to right now — the highest, unobstructed one, inferred from live orbits.'
+            tip={
+              stats.servingThroughObstruction
+                ? "Every serviceable satellite sits in a red (obstructed) cell of the dish's map. This is the highest one left — a guess, not a confident lock."
+                : "Our best guess at the satellite your dish is talking to right now — the highest usable one whose sky cell is not red on the obstruction map, inferred from live orbits."
+            }
           />
         </>
       )}

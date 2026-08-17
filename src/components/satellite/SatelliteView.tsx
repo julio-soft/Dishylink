@@ -187,9 +187,11 @@ export function SatelliteView({
   // view only (scrubbed history has no live constellation), and with the dish not
   // answering there is no live link to draw — so it goes quiet in both cases.
   const servingCandidate = viewingHistory || stale ? null : satellites.stats.servingCandidate;
+  const servingThroughObstruction =
+    !viewingHistory && !stale && satellites.stats.servingThroughObstruction;
   useEffect(() => {
-    scene?.setServing(servingCandidate);
-  }, [scene, servingCandidate]);
+    scene?.setServing(servingCandidate, servingThroughObstruction);
+  }, [scene, servingCandidate, servingThroughObstruction]);
 
   // Three DOM elements ride along with satellites: the serving one's name tag,
   // and — on whatever was tapped — the selection ring and its callout. The scene
