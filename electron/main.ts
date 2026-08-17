@@ -9,6 +9,7 @@ import {
   Tray,
   Menu,
   nativeImage,
+  type NativeImage,
   ipcMain,
   Notification,
   screen,
@@ -45,7 +46,13 @@ import {
   MENUBAR_THROUGHPUT_CHANNEL,
   UPDATE_STATE_CHANNEL,
 } from "./ipc";
-import { formatMenuBarRate, formatSpacedRate } from "./menuBarThroughput";
+import {
+  formatSpacedRate,
+  menuBarThroughputIconLayout,
+  menuBarThroughputLines,
+  renderMenuBarThroughputPng,
+  MENU_BAR_LOGICAL_HEIGHT,
+} from "./menuBarThroughput";
 import {
   showThroughputWidget,
   paintThroughputWidget,
@@ -69,6 +76,8 @@ const devServerUrl = process.env.VITE_DEV_SERVER_URL;
 
 let mainWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
+// The 18×18 app mark, restored when the two-line throughput image is cleared.
+let trayIdleIcon: NativeImage | null = null;
 
 const NOTIFY_ITEM_ID = "notify-alerts";
 const NOTIFY_REASON_ITEM_ID = "notify-alerts-reason";
@@ -79,8 +88,9 @@ let notifyItem: MenuItem | null = null;
 let notifyReasonItem: MenuItem | null = null;
 let throughputItem: MenuItem | null = null;
 
-// The live throughput readout: the macOS tray title, or the Windows floating widget
-// (throughputWidget.ts) — one preference, two paint targets, nothing on Linux.
+// The live throughput readout: the macOS tray image (two-line ↓/↑), or the Windows
+// floating widget (throughputWidget.ts) — one preference, two paint targets, nothing
+// on Linux.
 // Registered in dev too, but the window-closed feed is dark there since its
 // recorder runs only in the packaged app.
 const MENU_BAR_THROUGHPUT_SUPPORTED = process.platform === "darwin" || process.platform === "win32";
@@ -88,11 +98,6 @@ const THROUGHPUT_TICK_MS = 1_000;
 // Older than this, the feed is dead and the readout falls back to 0. Kept above
 // RENDERER_REPORT_STALE_MS so a window-close handoff doesn't flash zero.
 const THROUGHPUT_STALE_MS = 6_000;
-// A digit's width, and unlike a normal space macOS won't trim it from a title edge.
-const FIGURE_SPACE = " ";
-// The readout is right-aligned in this fixed width, so the icon holds and the numbers
-// swing in the gap before them. Fits "↓300.0Mb/s ↑300.0Mb/s" plus a gap from the icon.
-const THROUGHPUT_TITLE_WIDTH = 18;
 // A window quiet longer than this counts as not reporting, so the recorder takes over.
 // Not just "window exists": a minimized one has its timers throttled.
 const RENDERER_REPORT_STALE_MS = 4_000;
@@ -102,6 +107,9 @@ let latestThroughput: ThroughputSample | null = null;
 // quiet one (minimized, occluded, or closed) and hand the poll to the recorder.
 let lastRendererReportMs = 0;
 let throughputStaleTimer: ReturnType<typeof setInterval> | null = null;
+// Skip tray.setImage when the two-line PNG hasn't changed — replacing it every
+// second can flicker the status item.
+let lastDarwinThroughputIconKey = "";
 
 // Why the last notification failed, or null while they're arriving. Learned by
 // posting: macOS drops a request from an unregistered app silently, so only an attempt
@@ -215,7 +223,8 @@ function windowIsForeground(): boolean {
 
 function createTray(): void {
   const image = nativeImage.createFromPath(iconPath);
-  tray = new Tray(image.isEmpty() ? image : image.resize({ width: 18, height: 18 }));
+  trayIdleIcon = image.isEmpty() ? image : image.resize({ width: 18, height: 18 });
+  tray = new Tray(trayIdleIcon);
   tray.setToolTip("Dishylink");
   const menu = Menu.buildFromTemplate([
     { label: "Open Dishylink", click: showWindow },
@@ -246,7 +255,7 @@ function createTray(): void {
       enabled: false,
       visible: false,
     },
-    // macOS and Windows only: the surface it drives (tray title / floating widget)
+    // macOS and Windows only: the surface it drives (tray image / floating widget)
     // has no equivalent on Linux. The label names that surface per platform.
     ...(MENU_BAR_THROUGHPUT_SUPPORTED
       ? [
@@ -283,22 +292,56 @@ function createTray(): void {
   tray.on("right-click", () => tray?.popUpContextMenu(menu));
 }
 
-/** "↓39Kb/s ↑159Kb/s", right-aligned in a fixed-width block so the icon holds while
- *  the numbers swing in the leading gap (see THROUGHPUT_TITLE_WIDTH). */
-function throughputTitle(downBps: number, upBps: number): string {
-  const readout = `↓${formatMenuBarRate(downBps)} ↑${formatMenuBarRate(upBps)}`;
-  return readout.padStart(THROUGHPUT_TITLE_WIDTH, FIGURE_SPACE);
+/** macOS menu-bar height in logical points, from the primary display's work area. */
+function macMenuBarLogicalHeight(): number {
+  const display = screen.getPrimaryDisplay();
+  const fromWorkArea = display.workArea.y - display.bounds.y;
+  return fromWorkArea > 0 ? fromWorkArea : MENU_BAR_LOGICAL_HEIGHT;
+}
+
+/** Clear the two-line throughput image and put the app mark back. */
+function clearDarwinThroughputIcon(): void {
+  if (tray === null) return;
+  lastDarwinThroughputIconKey = "";
+  tray.setTitle("");
+  if (trayIdleIcon !== null) tray.setImage(trayIdleIcon);
+  tray.setToolTip("Dishylink");
+}
+
+/**
+ * Paint the two-line ↓/↑ template image into the macOS tray. setTitle is a
+ * single line and was too wide; the image is empty-title so only the bitmap
+ * occupies the bar. Width is fixed (widest rate) so neighbouring extras don't jump.
+ */
+function paintDarwinThroughputIcon(downBps: number, upBps: number): void {
+  if (tray === null) return;
+  const display = screen.getPrimaryDisplay();
+  const layout = menuBarThroughputIconLayout(display.scaleFactor, macMenuBarLogicalHeight());
+  const lines = menuBarThroughputLines(downBps, upBps);
+  const key = `${lines.down}|${lines.up}|${layout.width}x${layout.height}x${layout.glyphScale}`;
+  if (key === lastDarwinThroughputIconKey) return;
+  const png = renderMenuBarThroughputPng(downBps, upBps, layout);
+  const image = nativeImage.createFromBuffer(png, { scaleFactor: layout.scaleFactor });
+  image.setTemplateImage(true);
+  if (image.isEmpty()) {
+    clearDarwinThroughputIcon();
+    return;
+  }
+  lastDarwinThroughputIconKey = key;
+  tray.setTitle("");
+  tray.setImage(image);
+  tray.setToolTip(`Dishylink — ${lines.down} ${lines.up}`);
 }
 
 /** Paint the readout from the latest throughput, or clear it when off. A stale
- *  sample (dish unreachable) reads as 0, not a frozen value. macOS writes the tray
- *  title; Windows drives the floating widget. */
+ *  sample (dish unreachable) reads as 0, not a frozen value. macOS writes a
+ *  two-line tray image; Windows drives the floating widget. */
 function applyMenuBarThroughput(): void {
   if (!MENU_BAR_THROUGHPUT_SUPPORTED || tray === null) return;
   const on = preferences().menuBarThroughput;
   if (throughputItem !== null) throughputItem.checked = on;
   if (!on) {
-    if (process.platform === "darwin") tray.setTitle("");
+    if (process.platform === "darwin") clearDarwinThroughputIcon();
     else hideThroughputWidget();
     return;
   }
@@ -307,9 +350,9 @@ function applyMenuBarThroughput(): void {
   const downBps = fresh ? sample.downBps : 0;
   const upBps = fresh ? sample.upBps : 0;
   if (process.platform === "darwin") {
-    tray.setTitle(throughputTitle(downBps, upBps), { fontType: "monospaced" });
+    paintDarwinThroughputIcon(downBps, upBps);
   } else {
-    // The widget has room for the spaced unit; the menu-bar title packs it out.
+    // The widget has room for the spaced unit; the menu-bar image packs it out.
     showThroughputWidget();
     paintThroughputWidget(formatSpacedRate(downBps), formatSpacedRate(upBps));
   }
