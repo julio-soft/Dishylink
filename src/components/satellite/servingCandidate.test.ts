@@ -2,7 +2,13 @@ import { describe, expect, it } from "vitest";
 import type { DishObstructionMapJson } from "@core/dishClient";
 import type { SatelliteSky } from "../../lib/satellites";
 import { skyDirectionToGrid } from "../obstruction/obstructionFrame";
-import { isServeableKind, pickServingCandidate, skyObstructionKind } from "./servingCandidate";
+import {
+  isServeableKind,
+  pickServingCandidate,
+  previewLinkName,
+  servingLosCell,
+  skyObstructionKind,
+} from "./servingCandidate";
 
 const SIZE = 11;
 const MAX_THETA = 80;
@@ -89,13 +95,9 @@ describe("pickServingCandidate", () => {
     const blocked = sat("STARLINK-REPORTED", 0, 75);
     const open = sat("STARLINK-OPEN", 90, 40);
     plant(obstruction, blocked.azimuthDeg, blocked.elevationDeg, RED);
-    const pick = pickServingCandidate(
-      [blocked, open],
-      obstruction,
-      "rev4Standard",
-      0,
-      blocked.name,
-    );
+    const pick = pickServingCandidate([blocked, open], obstruction, "rev4Standard", 0, {
+      preferredName: blocked.name,
+    });
     expect(pick?.sky.name).toBe("STARLINK-OPEN");
     expect(pick?.throughObstruction).toBe(false);
   });
@@ -104,13 +106,9 @@ describe("pickServingCandidate", () => {
     const obstruction = map(CLEAR);
     const preferred = sat("STARLINK-REPORTED", 90, 40);
     const higher = sat("STARLINK-HIGH", 0, 80);
-    const pick = pickServingCandidate(
-      [higher, preferred],
-      obstruction,
-      "rev4Standard",
-      0,
-      preferred.name,
-    );
+    const pick = pickServingCandidate([higher, preferred], obstruction, "rev4Standard", 0, {
+      preferredName: preferred.name,
+    });
     expect(pick?.sky.name).toBe("STARLINK-REPORTED");
   });
 
@@ -164,5 +162,101 @@ describe("pickServingCandidate", () => {
     const pick = pickServingCandidate([low, high], null, "rev4Standard", 0);
     expect(pick?.sky.name).toBe("HIGH");
     expect(pick?.throughObstruction).toBe(false);
+  });
+
+  it("first pick still prefers the best clear satellite", () => {
+    const obstruction = map(CLEAR);
+    const high = sat("HIGH", 10, 70);
+    const low = sat("LOW", 200, 30);
+    const pick = pickServingCandidate([low, high], obstruction, "rev4Standard", 0);
+    expect(pick?.sky.name).toBe("HIGH");
+    expect(pick?.throughObstruction).toBe(false);
+  });
+
+  it("stays on the current satellite when a slightly better clear one appears", () => {
+    const obstruction = map(CLEAR);
+    const current = sat("CURRENT", 180, 48);
+    const slightlyHigher = sat("HIGHER", 10, 55);
+    const pick = pickServingCandidate([slightlyHigher, current], obstruction, "rev4Standard", 0, {
+      currentName: current.name,
+    });
+    expect(pick?.sky.name).toBe("CURRENT");
+    expect(pick?.throughObstruction).toBe(false);
+  });
+
+  it("switches when the current satellite becomes red and a clear one exists", () => {
+    const obstruction = map(CLEAR);
+    const current = sat("CURRENT", 0, 70);
+    const open = sat("OPEN", 180, 40);
+    plant(obstruction, current.azimuthDeg, current.elevationDeg, RED);
+    const pick = pickServingCandidate([current, open], obstruction, "rev4Standard", 0, {
+      currentName: current.name,
+    });
+    expect(pick?.sky.name).toBe("OPEN");
+    expect(pick?.throughObstruction).toBe(false);
+  });
+
+  it("switches when the current satellite disappears from the catalog", () => {
+    const obstruction = map(CLEAR);
+    const leftover = sat("LEFTOVER", 90, 50);
+    const pick = pickServingCandidate([leftover], obstruction, "rev4Standard", 0, {
+      currentName: "GONE",
+    });
+    expect(pick?.sky.name).toBe("LEFTOVER");
+  });
+
+  it("keeps a red current satellite when every remaining candidate is red", () => {
+    const obstruction = map(RED);
+    const current = sat("CURRENT-RED", 180, 40);
+    const higherRed = sat("HIGHER-RED", 0, 75);
+    const pick = pickServingCandidate([higherRed, current], obstruction, "rev4Standard", 0, {
+      currentName: current.name,
+    });
+    expect(pick?.sky.name).toBe("CURRENT-RED");
+    expect(pick?.throughObstruction).toBe(true);
+  });
+});
+
+describe("servingLosCell", () => {
+  it("maps a satellite az/el to the same earth-framed cell the dome uses", () => {
+    const obstruction = map(CLEAR, "FRAME_EARTH");
+    const sky = sat("N", 0, 40);
+    const radial = (90 - sky.elevationDeg) / MAX_THETA;
+    const expected = skyDirectionToGrid(sky.azimuthDeg, radial, SIZE, "FRAME_EARTH", 0);
+    expect(servingLosCell(sky, obstruction, "rev4Standard", 0)).toEqual({
+      row: expected.row,
+      col: expected.col,
+      kind: "clear",
+    });
+  });
+
+  it("maps the same geographic az/el onto a different UT cell than earth-north", () => {
+    const obstruction = map(CLEAR, "FRAME_UT");
+    plant(obstruction, 0, 40, RED, 0);
+    const sky = sat("N", 0, 40);
+    const hit = servingLosCell(sky, obstruction, "mini1", 0);
+    const ut = skyDirectionToGrid(0, (90 - 40) / MAX_THETA, SIZE, "FRAME_UT", 0);
+    const earth = skyDirectionToGrid(0, (90 - 40) / MAX_THETA, SIZE, "FRAME_EARTH", 0);
+    expect(hit).toEqual({ row: ut.row, col: ut.col, kind: "obstructed" });
+    expect(ut).not.toEqual(earth);
+  });
+
+  it("returns null past the map cone, so nothing is highlighted off the dome", () => {
+    expect(servingLosCell(sat("low", 0, 5), map(CLEAR), "rev4Standard", 0)).toBeNull();
+  });
+});
+
+describe("previewLinkName", () => {
+  it("hides the preview when the selected sat is the serving one", () => {
+    expect(previewLinkName("STARLINK-A", "STARLINK-A")).toBeNull();
+  });
+
+  it("names the selected sat when it is not the serving one", () => {
+    expect(previewLinkName("STARLINK-B", "STARLINK-A")).toBe("STARLINK-B");
+  });
+
+  it("clears the preview when nothing is selected", () => {
+    expect(previewLinkName(null, "STARLINK-A")).toBeNull();
+    expect(previewLinkName(undefined, "STARLINK-A")).toBeNull();
   });
 });

@@ -18,6 +18,7 @@ import {
   buildDomePoints,
   buildStars,
   buildTerrain,
+  domeSurfaceAtSky,
   type SkySurvey,
 } from "./skyGeometry";
 import { createPrograms } from "./skyPrograms";
@@ -49,6 +50,8 @@ export interface SkyScene {
   /** The likely serving satellite, drawn with a beam from the dish.
    *  `throughObstruction` dims the beam: we had to name a sat in a red cell. */
   setServing(sky: SatelliteSky | null, throughObstruction?: boolean): void;
+  /** A second, light-blue "what if" beam to a tapped non-serving satellite. */
+  setPreview(sky: SatelliteSky | null): void;
   /**
    * Anchors DOM elements to satellites: each entry is reported its subject's
    * screen position every frame, so labels track without a React render per frame.
@@ -88,6 +91,9 @@ const TRAIL_INTERVAL_MS = 550;
 
 /** Matches the dashboard's dark --page (#000000) so the canvas and the chrome agree. */
 const FOG: [number, number, number] = [0, 0, 0];
+
+const BEAM_SERVING: [number, number, number] = [0.92, 0.95, 1.0];
+const BEAM_PREVIEW: [number, number, number] = [0.42, 0.72, 1.0];
 
 /** "#rrggbb" or "rgb(r, g, b)" → 0–1 components; null if it is neither. */
 function parseColor(value: string): [number, number, number] | null {
@@ -228,6 +234,11 @@ export function createSkyScene(
   let servingName: string | null = null;
   let beamThroughObstruction = false;
   let beamTarget: [number, number, number] | null = null;
+  /** Tapped non-serving sat — a second beam, never the picker's choice. */
+  let previewName: string | null = null;
+  let previewTarget: [number, number, number] | null = null;
+  const losHitVerts = new Float32Array(4);
+  const losHitBuffer = buffer(losHitVerts, gl.DYNAMIC_DRAW);
   /** This frame's satellites and their world positions, kept for picking and labels. */
   let frameSky: SatelliteSky[] = [];
   let framePositions: Array<[number, number, number]> = [];
@@ -353,10 +364,17 @@ export function createSkyScene(
     return best;
   }
 
-  function drawBeam(mvp: Float32Array, eye: number[]) {
-    if (!beamTarget) return;
+  function drawBeam(
+    mvp: Float32Array,
+    eye: number[],
+    target: [number, number, number] | null,
+    color: [number, number, number],
+    gain: number,
+    apparent = 0.02,
+  ) {
+    if (!target) return;
     const a = dish.origin,
-      b = beamTarget;
+      b = target;
     const dx = b[0] - a[0],
       dy = b[1] - a[1],
       dz = b[2] - a[2];
@@ -376,9 +394,8 @@ export function createSkyScene(
     // Width scales with each end's distance from the camera, so the beam holds a
     // constant thickness on screen. A fixed world width instead renders wide at
     // the dish and thins toward the satellite — the taper is just perspective.
-    const APPARENT = 0.02;
     const halfWidth = (p: readonly number[]) =>
-      Math.hypot(eye[0] - p[0], eye[1] - p[1], eye[2] - p[2]) * APPARENT;
+      Math.hypot(eye[0] - p[0], eye[1] - p[1], eye[2] - p[2]) * apparent;
     // along: 0 at the dish end, 1 at the satellite — lets the fragment fade the base.
     const corner = (p: readonly number[], side: number, i: number, along: number) => {
       const w = halfWidth(p) * side;
@@ -398,7 +415,8 @@ export function createSkyScene(
     gl.bufferSubData(gl.ARRAY_BUFFER, 0, beamVerts);
     gl.useProgram(beamProgram);
     gl.uniformMatrix4fv(gl.getUniformLocation(beamProgram, "uMvp"), false, mvp);
-    gl.uniform1f(gl.getUniformLocation(beamProgram, "uGain"), beamThroughObstruction ? 0.28 : 1);
+    gl.uniform1f(gl.getUniformLocation(beamProgram, "uGain"), gain);
+    gl.uniform3f(gl.getUniformLocation(beamProgram, "uColor"), color[0], color[1], color[2]);
     const aPos = gl.getAttribLocation(beamProgram, "aPos");
     const aAcross = gl.getAttribLocation(beamProgram, "aAcross");
     const aAlong = gl.getAttribLocation(beamProgram, "aAlong");
@@ -416,10 +434,47 @@ export function createSkyScene(
     gl.disable(gl.BLEND);
   }
 
+  function servingLookAngles(): { azimuthDeg: number; elevationDeg: number } | null {
+    const sat = frameSky.find((sky) => sky.name === servingName);
+    if (!sat) return null;
+    if (sat.topocentric && sat.sampledAtMs !== undefined) {
+      const dt = Math.min(0.25, Math.max(0, (Date.now() - sat.sampledAtMs) / 1000));
+      const { azimuthDeg, elevationDeg } = advanceLookAngles(sat.topocentric, dt);
+      return { azimuthDeg, elevationDeg };
+    }
+    return { azimuthDeg: sat.azimuthDeg, elevationDeg: sat.elevationDeg };
+  }
+
+  /** Bright marker where the serving LOS meets the dome — the white point. */
+  function drawLosHit(mvp: Float32Array) {
+    if (!domeVisible || !servingName) return;
+    const look = servingLookAngles();
+    if (!look) return;
+    const at = domeSurfaceAtSky(look.azimuthDeg, look.elevationDeg, survey.maxThetaDeg);
+    if (!at) return;
+    // Serveable path: a larger clear (white) dot. All-red fallback: keep the
+    // obstructed colour so the hit does not read as a happy lock.
+    const kind = beamThroughObstruction ? 3 : 1;
+    losHitVerts[0] = at[0];
+    losHitVerts[1] = at[1];
+    losHitVerts[2] = at[2];
+    losHitVerts[3] = kind;
+    gl.bindBuffer(gl.ARRAY_BUFFER, losHitBuffer);
+    gl.bufferSubData(gl.ARRAY_BUFFER, 0, losHitVerts);
+    gl.useProgram(dotProgram);
+    gl.uniformMatrix4fv(gl.getUniformLocation(dotProgram, "uMvp"), false, mvp);
+    gl.uniform1f(gl.getUniformLocation(dotProgram, "uPointScale"), canvas.height * 0.016);
+    const aData = gl.getAttribLocation(dotProgram, "aData");
+    gl.enableVertexAttribArray(aData);
+    gl.vertexAttribPointer(aData, 4, gl.FLOAT, false, 16, 0);
+    gl.drawArrays(gl.POINTS, 0, 1);
+  }
+
   function refreshSatellites() {
     if (!satellites || !sampleSatellites) {
       satelliteCount = 0;
       beamTarget = null;
+      previewTarget = null;
       frameTrails = [];
       return;
     }
@@ -427,6 +482,7 @@ export function createSkyScene(
     const floorDeg = 90 - survey.maxThetaDeg;
     const nowMs = Date.now();
     beamTarget = null;
+    previewTarget = null;
     frameSky = [];
     framePositions = [];
     frameTrails = [];
@@ -445,6 +501,7 @@ export function createSkyScene(
       // React last handed us — about once a second — and it would visibly step
       // while the satellites around it moved smoothly.
       if (servingName !== null && sat.name === servingName) beamTarget = at;
+      if (previewName !== null && sat.name === previewName) previewTarget = at;
       frameSky.push(sat);
       framePositions.push(at);
       offsets[n * 3] = at[0];
@@ -724,7 +781,9 @@ export function createSkyScene(
     // both sit crisply on top of the haze rather than behind it.
     drawTrails(mvp, eye);
     drawSatellites(mvp);
-    drawBeam(mvp, eye);
+    // Preview under the real beam so the live link stays the one you read.
+    drawBeam(mvp, eye, previewTarget, BEAM_PREVIEW, 0.72, 0.016);
+    drawBeam(mvp, eye, beamTarget, BEAM_SERVING, beamThroughObstruction ? 0.28 : 1);
 
     // Feed the DOM label its position for this frame. Reporting through a
     // callback keeps it out of React state, which cannot run at frame rate.
@@ -750,7 +809,10 @@ export function createSkyScene(
     const aData = gl.getAttribLocation(dotProgram, "aData");
     gl.enableVertexAttribArray(aData);
     gl.vertexAttribPointer(aData, 4, gl.FLOAT, false, 16, 0);
-    if (domeVisible) gl.drawArrays(gl.POINTS, 0, domeData.length / 4);
+    if (domeVisible) {
+      gl.drawArrays(gl.POINTS, 0, domeData.length / 4);
+      drawLosHit(mvp);
+    }
 
     frameHandle = requestAnimationFrame(frame);
   }
@@ -784,6 +846,10 @@ export function createSkyScene(
       servingName = sky?.name ?? null;
       beamThroughObstruction = throughObstruction === true;
       if (!sky) beamTarget = null;
+    },
+    setPreview(sky) {
+      previewName = sky?.name ?? null;
+      if (!sky) previewTarget = null;
     },
     setTrackers(next) {
       // A dropped tracker gets one last null — the same signal the draw loop

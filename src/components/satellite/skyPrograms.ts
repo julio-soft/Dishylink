@@ -86,14 +86,14 @@ void main() { vAcross = aAcross; vAlong = aAlong; gl_Position = uMvp * vec4(aPos
 
 const BEAM_FRAGMENT = `
 precision mediump float; varying float vAcross; varying float vAlong;
-uniform float uGain;
+uniform float uGain; uniform vec3 uColor;
 void main() {
   float edge = 1.0 - abs(vAcross);
   float core = pow(clamp(edge, 0.0, 1.0), 2.2);
   // Fade the base so the ribbon emerges from the dish instead of blooming a bright
   // blob where it overlaps the panel (additive over the white face).
   core *= smoothstep(0.0, 0.06, vAlong) * uGain;
-  gl_FragColor = vec4(vec3(0.92, 0.95, 1.0) * core, core);
+  gl_FragColor = vec4(uColor * core, core);
 }`;
 
 // The satellite trail: a camera-facing ribbon down each path, feathered across

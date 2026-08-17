@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { buildDomePoints, observedEnvelope } from "./skyGeometry";
+import { buildDomePoints, domeSurfaceAtSky, observedEnvelope } from "./skyGeometry";
 import type { SkySurvey } from "./skyGeometry";
 
 /** A grid where every cell inside `readTo` (in grid radius) is a clear reading
@@ -131,5 +131,26 @@ describe("buildDomePoints", () => {
     }
     const after = kindsOf(buildDomePoints(grid, true));
     expect(after[0]).toBeGreaterThanOrEqual(8 * 8);
+  });
+});
+
+describe("domeSurfaceAtSky", () => {
+  it("places due-north mid-sky on the north side of the dome", () => {
+    const at = domeSurfaceAtSky(0, 40, 80);
+    expect(at).not.toBeNull();
+    expect(at![0]).toBeCloseTo(0, 5);
+    expect(at![2]).toBeLessThan(0);
+    const zenith = ((90 - 40) * Math.PI) / 180;
+    expect(at![1]).toBeCloseTo(Math.cos(zenith) + 0.18, 5);
+  });
+
+  it("lands on the same sphere the dome cells are built on", () => {
+    const at = domeSurfaceAtSky(90, 50, 80)!;
+    const lifted = at[1] - 0.18;
+    expect(at[0] * at[0] + lifted * lifted + at[2] * at[2]).toBeCloseTo(1, 5);
+  });
+
+  it("returns null past the map cone", () => {
+    expect(domeSurfaceAtSky(0, 5, 80)).toBeNull();
   });
 });

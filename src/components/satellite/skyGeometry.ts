@@ -56,6 +56,25 @@ function decode<T extends Int16Array | Uint16Array>(
  */
 const DOME_LIFT = 0.18;
 
+/**
+ * Where a geographic az/el ray meets the obstruction dome — the white
+ * communication point the serving beam punches through. Same lift and
+ * spherical mapping as `buildDomePoints`, so the marker sits on a cell.
+ * Null when the ray misses the map cone.
+ */
+export function domeSurfaceAtSky(
+  azimuthDeg: number,
+  elevationDeg: number,
+  maxThetaDeg: number,
+): [number, number, number] | null {
+  const maxTheta = (maxThetaDeg * Math.PI) / 180;
+  const zenith = ((90 - elevationDeg) * Math.PI) / 180;
+  if (zenith < 0 || zenith > maxTheta) return null;
+  const azimuth = (azimuthDeg * Math.PI) / 180;
+  const ring = Math.sin(zenith);
+  return [ring * Math.sin(azimuth), Math.cos(zenith) + DOME_LIFT, -ring * Math.cos(azimuth)];
+}
+
 /** The envelope's resolution: 72 spokes of 5°, widened across ±3 of them. */
 const ENVELOPE_SPOKES = 72;
 const ENVELOPE_REACH = 3;

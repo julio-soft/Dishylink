@@ -42,6 +42,8 @@ vi.mock("./skyScene", () => ({
       setTrimUnmapped: () => calls.push("setTrimUnmapped"),
       setSampler: (sample: unknown) => calls.push(sample ? "setSampler(fn)" : "setSampler(null)"),
       setServing: () => calls.push("setServing"),
+      setPreview: (sky: { name?: string } | null) =>
+        calls.push(sky ? `setPreview(${sky.name})` : "setPreview(null)"),
       setTrackers: (next: typeof scene.trackers) => {
         calls.push("setTrackers");
         scene.trackers = next;
@@ -208,4 +210,47 @@ test("the selection ring marks the satellite you tapped, not the serving one", a
     "the ring sits on the tapped satellite, not the serving one at 50,60",
   ).toBe("translate(300px, 200px)");
   expect(ring!.style.display).toBe("block");
+});
+
+test("tapping a non-serving satellite draws a preview beam, not a new serving pick", async () => {
+  calls.length = 0;
+  scene.trackers = [];
+  scene.pick = null;
+
+  render(
+    <TooltipProvider>
+      <SatelliteView
+        obstructionMap={MAP}
+        status={STATUS}
+        satellites={{
+          feedState: "active",
+          errorReason: null,
+          stats: {
+            inViewCount: 2,
+            serviceableCount: 2,
+            servingCandidate: SERVING,
+            servingThroughObstruction: false,
+            forecastMinServiceable30m: null,
+            constellationSize: 2,
+          },
+          sampleSky: () => [SERVING, TAPPED],
+          servingCandidateName: SERVING.name,
+        }}
+        observerLocation={{ latitudeDeg: 51.5, longitudeDeg: -0.12, altitudeM: 0 }}
+        onLocationSaved={() => {}}
+        onClearLocation={() => {}}
+        onClose={() => {}}
+      />
+    </TooltipProvider>,
+  );
+  await settle();
+
+  expect(scene.pick).toBeTruthy();
+  scene.pick!(TAPPED);
+  await settle();
+  expect(calls).toContain(`setPreview(${TAPPED.name})`);
+
+  scene.pick!(SERVING);
+  await settle();
+  expect(calls).toContain("setPreview(null)");
 });

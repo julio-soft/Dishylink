@@ -15,6 +15,7 @@ import type {
 import type { SatelliteFeed } from "../../hooks/useSatellites";
 import type { ObserverLocation } from "../../lib/satellites";
 import { useObstructionSnapshots } from "../../hooks/useObstructionSnapshots";
+import { previewLinkName } from "./servingCandidate";
 import { liveSurvey, snapshotSurvey } from "./skySurvey";
 import { ObstructionTimeLapse } from "../obstruction/ObstructionTimeLapse";
 import { ObstructionKey, ObstructionStats } from "../obstruction/ObstructionKey";
@@ -189,9 +190,20 @@ export function SatelliteView({
   const servingCandidate = viewingHistory || stale ? null : satellites.stats.servingCandidate;
   const servingThroughObstruction =
     !viewingHistory && !stale && satellites.stats.servingThroughObstruction;
+  const servingName = stale ? null : (satellites.stats.servingCandidate?.name ?? null);
   useEffect(() => {
     scene?.setServing(servingCandidate, servingThroughObstruction);
   }, [scene, servingCandidate, servingThroughObstruction]);
+
+  // A light-blue "what if" beam to a tapped sat that is not the live link.
+  // Selection state already lives here; this does not retarget the picker.
+  const previewName =
+    viewingHistory || stale ? null : previewLinkName(selected?.sky.name, servingName);
+  const previewSky =
+    previewName && selected && selected.sky.name === previewName ? selected.sky : null;
+  useEffect(() => {
+    scene?.setPreview(previewSky);
+  }, [scene, previewSky]);
 
   // Three DOM elements ride along with satellites: the serving one's name tag,
   // and — on whatever was tapped — the selection ring and its callout. The scene
@@ -202,7 +214,6 @@ export function SatelliteView({
   // The ring belongs to the SELECTED satellite, so it has to ride the selected
   // tracker. It once lived inside the label node below, which follows the
   // serving satellite — so it marked the serving one no matter what was tapped.
-  const servingName = stale ? null : (satellites.stats.servingCandidate?.name ?? null);
   const selectedName = selected?.sky.name ?? null;
   useEffect(() => {
     if (!scene) return;
