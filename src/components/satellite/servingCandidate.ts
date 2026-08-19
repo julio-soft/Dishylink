@@ -11,13 +11,14 @@
 // how the grid is aimed, not a second scoring rule — Feature A already maps
 // those frames onto geographic az/el.
 //
-// The MUST: never prefer a satellite whose sky cell the dome paints red
-// (`obstructed`) when a non-red candidate is in view. The previous in-hook
-// check used a 5% blockage cutoff and treated a missing/out-of-range cell as
-// clear, so a sat sitting on a red patch could still win.
+// Eligible cells are ones with a known communication report: `clear` or
+// `partial`. Red (`obstructed`) and unmapped / no-report / unknown / outside
+// the cone are ineligible. Each stats tick picks the best eligible candidate
+// (elevation first, then a clear-cell bonus and a mild range penalty) — no
+// hysteresis. Holding last tick's name kept the beam on impossible angles.
 //
-// Once a bird is named, keep it while it can still carry a link. Hopping to a
-// slightly higher neighbour every second is not how a terminal behaves.
+// If every candidate is ineligible, fall back to the highest remaining and
+// mark `throughObstruction` so the beam is dimmed rather than looking sure.
 
 import type { DishObstructionMapJson } from "@core/dishClient";
 import type { DishModel } from "../../lib/dishMesh";
@@ -30,8 +31,9 @@ export type SkyObstructionKind = DomePointKind | "outside";
 
 export interface ServingPick {
   sky: SatelliteSky;
-  /** True when every serviceable candidate sat in a red cell. The view still
-   *  names a bird so the beam has somewhere to go, but it must not look sure. */
+  /** True when every serviceable candidate sat in an ineligible cell (red or
+   *  unmapped / no report). The view still names a bird so the beam has
+   *  somewhere to go, but it must not look sure. */
   throughObstruction: boolean;
 }
 
@@ -42,24 +44,14 @@ export interface ServingLosCell {
   kind: SkyObstructionKind;
 }
 
-/**
- * Names the picker can hold onto. `preferredName` is a dish-reported id (rare).
- * `currentName` is the last pick — kept while that bird can still carry a link,
- * so a slightly higher neighbour does not steal the beam every second.
- */
-export interface ServingHold {
-  preferredName?: string | null;
-  currentName?: string | null;
-}
-
-/** Is this cell one the dish can use? Red (`obstructed`) is not. */
+/** A cell the dish can use: a known communication report, not red and not blank. */
 export function isServeableKind(kind: SkyObstructionKind): boolean {
-  return kind === "clear" || kind === "partial" || kind === "unmapped";
+  return kind === "clear" || kind === "partial";
 }
 
 /**
  * The obstruction-map cell a geographic az/el ray hits — the same cell the
- * dome paints, so the white LOS marker and the picker never disagree.
+ * dome paints, so picker eligibility and the map never disagree.
  * Null when there is no map or the ray misses the cone.
  */
 export function servingLosCell(
@@ -114,9 +106,10 @@ export function previewLinkName(
 }
 
 /**
- * Rank among non-red candidates. Elevation dominates — a high partial beats a
- * clear bird on the horizon — with a small bonus for a fully clear cell and a
- * mild penalty for range, so two sats at the same height prefer the nearer one.
+ * Rank among eligible (clear / partial) candidates. Elevation dominates — a
+ * high partial beats a clear bird on the horizon — with a small bonus for a
+ * fully clear cell and a mild penalty for range, so two sats at the same
+ * height prefer the nearer one.
  */
 function score(sky: SatelliteSky, kind: SkyObstructionKind): number {
   const kindBonus = kind === "clear" ? 4 : kind === "partial" ? 1 : 0;
@@ -149,7 +142,7 @@ export function pickServingCandidate(
   obstructionMap: DishObstructionMapJson | null,
   dishModel: DishModel,
   boresightAzimuthDeg: number,
-  hold?: ServingHold | null,
+  preferredName?: string | null,
 ): ServingPick | null {
   const aboveFloor = serviceable(inView);
   if (aboveFloor.length === 0) return null;
@@ -157,10 +150,8 @@ export function pickServingCandidate(
   const kindOf = (sky: SatelliteSky) =>
     skyObstructionKind(sky, obstructionMap, dishModel, boresightAzimuthDeg);
 
-  const preferredName = hold?.preferredName;
-  const currentName = hold?.currentName;
-
-  // A dish-reported name (when one exists) still loses if that sky point is red.
+  // A dish-reported name (when one exists) still loses if that sky point has
+  // no usable communication report (red, unmapped, or outside the cone).
   if (preferredName) {
     const preferred = aboveFloor.find((sky) => sky.name === preferredName);
     if (preferred && isServeableKind(kindOf(preferred))) {
@@ -168,28 +159,9 @@ export function pickServingCandidate(
     }
   }
 
-  const clear = aboveFloor.filter((sky) => isServeableKind(kindOf(sky)));
-
-  // Hold the current bird while it can still talk: still in the catalog, still
-  // above the service floor, and not sitting in red when a clear path exists.
-  // A neighbour that scores a few degrees higher is not a reason to hop — a
-  // real terminal would keep the link. Red with a clear alternative is "can
-  // no longer communicate", so that does not stick.
-  if (currentName) {
-    const current = aboveFloor.find((sky) => sky.name === currentName);
-    if (current) {
-      const currentKind = kindOf(current);
-      if (isServeableKind(currentKind)) {
-        return { sky: current, throughObstruction: false };
-      }
-      if (clear.length === 0) {
-        return { sky: current, throughObstruction: true };
-      }
-    }
-  }
-
-  if (clear.length > 0) {
-    const sky = bestBy(clear, (candidate) => score(candidate, kindOf(candidate)));
+  const eligible = aboveFloor.filter((sky) => isServeableKind(kindOf(sky)));
+  if (eligible.length > 0) {
+    const sky = bestBy(eligible, (candidate) => score(candidate, kindOf(candidate)));
     return sky ? { sky, throughObstruction: false } : null;
   }
 

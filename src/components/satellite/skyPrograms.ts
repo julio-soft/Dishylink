@@ -11,7 +11,7 @@ const DOT_VERTEX = `
 attribute vec4 aData; uniform mat4 uMvp; uniform float uPointScale; varying float vKind;
 void main() {
   gl_Position = uMvp * vec4(aData.xyz, 1.0);
-  float base = aData.w > 2.5 ? 1.7 : aData.w > 1.5 ? 1.45 : 1.0;
+  float base = aData.w > 3.5 ? 1.9 : aData.w > 2.5 ? 1.7 : aData.w > 1.5 ? 1.45 : 1.0;
   gl_PointSize = clamp(uPointScale * base / gl_Position.w, 1.5, 14.0);
   vKind = aData.w;
 }`;
@@ -26,14 +26,15 @@ void main() {
 const DOT_FRAGMENT = `
 precision mediump float; varying float vKind;
 uniform vec3 uUnmapped; uniform vec3 uClear; uniform vec3 uPartial; uniform vec3 uObstructed;
-uniform vec3 uFog;
+uniform vec3 uLos; uniform vec3 uFog;
 void main() {
   vec2 d = gl_PointCoord - 0.5;
   if (dot(d, d) > 0.25) discard;
   vec3 col = vKind < 0.5 ? mix(uUnmapped, uFog, 0.7)
            : vKind < 1.5 ? uClear
            : vKind < 2.5 ? uPartial
-           : uObstructed;
+           : vKind < 3.5 ? uObstructed
+           : uLos;
   gl_FragColor = vec4(col, 1.0);
 }`;
 

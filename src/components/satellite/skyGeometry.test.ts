@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { buildDomePoints, domeSurfaceAtSky, observedEnvelope } from "./skyGeometry";
+import {
+  DOME_LIFT,
+  buildDomePoints,
+  domeSurfaceAlongRay,
+  domeSurfaceAtSky,
+  observedEnvelope,
+} from "./skyGeometry";
 import type { SkySurvey } from "./skyGeometry";
 
 /** A grid where every cell inside `readTo` (in grid radius) is a clear reading
@@ -141,16 +147,71 @@ describe("domeSurfaceAtSky", () => {
     expect(at![0]).toBeCloseTo(0, 5);
     expect(at![2]).toBeLessThan(0);
     const zenith = ((90 - 40) * Math.PI) / 180;
-    expect(at![1]).toBeCloseTo(Math.cos(zenith) + 0.18, 5);
+    expect(at![1]).toBeCloseTo(Math.cos(zenith) + DOME_LIFT, 5);
   });
 
   it("lands on the same sphere the dome cells are built on", () => {
     const at = domeSurfaceAtSky(90, 50, 80)!;
-    const lifted = at[1] - 0.18;
+    const lifted = at[1] - DOME_LIFT;
     expect(at[0] * at[0] + lifted * lifted + at[2] * at[2]).toBeCloseTo(1, 5);
   });
 
   it("returns null past the map cone", () => {
     expect(domeSurfaceAtSky(0, 5, 80)).toBeNull();
+  });
+});
+
+describe("domeSurfaceAlongRay", () => {
+  /** Same mapping the scene uses to place a satellite from look angles. */
+  function satAt(
+    azimuthDeg: number,
+    elevationDeg: number,
+    radius: number,
+  ): [number, number, number] {
+    const az = (azimuthDeg * Math.PI) / 180;
+    const el = (elevationDeg * Math.PI) / 180;
+    return [
+      Math.cos(el) * Math.sin(az) * radius,
+      Math.sin(el) * radius,
+      -Math.cos(el) * Math.cos(az) * radius,
+    ];
+  }
+
+  it("puts the LOS marker on the dish-to-satellite ray", () => {
+    // Offset origin like a real beam exit: not the sphere centre, not (0,0,0).
+    const origin: [number, number, number] = [0.03, 0.07, -0.02];
+    const target = satAt(40, 52, 2.4);
+    const hit = domeSurfaceAlongRay(origin, target, 80);
+    expect(hit).not.toBeNull();
+    const toHit = [hit![0] - origin[0], hit![1] - origin[1], hit![2] - origin[2]];
+    const toSat = [target[0] - origin[0], target[1] - origin[1], target[2] - origin[2]];
+    const cross = [
+      toHit[1] * toSat[2] - toHit[2] * toSat[1],
+      toHit[2] * toSat[0] - toHit[0] * toSat[2],
+      toHit[0] * toSat[1] - toHit[1] * toSat[0],
+    ];
+    expect(Math.hypot(cross[0], cross[1], cross[2])).toBeLessThan(1e-8);
+    const t =
+      (toHit[0] * toSat[0] + toHit[1] * toSat[1] + toHit[2] * toSat[2]) /
+      (toSat[0] * toSat[0] + toSat[1] * toSat[1] + toSat[2] * toSat[2]);
+    expect(t).toBeGreaterThan(0);
+    expect(t).toBeLessThan(1);
+    const lifted = hit![1] - DOME_LIFT;
+    expect(hit![0] * hit![0] + lifted * lifted + hit![2] * hit![2]).toBeCloseTo(1, 5);
+  });
+
+  it("stays colinear for a due-north satellite the way the serving beam is drawn", () => {
+    const origin: [number, number, number] = [0, 0.05, 0];
+    const target = satAt(0, 45, 2.2);
+    const hit = domeSurfaceAlongRay(origin, target, 80)!;
+    expect(hit[0]).toBeCloseTo(0, 5);
+    expect(hit[2]).toBeLessThan(0);
+    const crossY = hit[0] * (target[2] - origin[2]) - hit[2] * (target[0] - origin[0]);
+    expect(Math.abs(crossY)).toBeLessThan(1e-8);
+  });
+
+  it("returns null when the ray misses the survey cap", () => {
+    const origin: [number, number, number] = [0, 0.05, 0];
+    expect(domeSurfaceAlongRay(origin, satAt(0, 5, 2.2), 80)).toBeNull();
   });
 });

@@ -48,8 +48,8 @@ export interface SatelliteStats {
   inViewCount: number;
   serviceableCount: number;
   servingCandidate: SatelliteSky | null;
-  /** True when the beam names a sat that sits in a red cell because nothing
-   *  clear was in view. The view dims the beam rather than looking certain. */
+  /** True when the beam names a sat in a red or unmapped cell because nothing
+   *  with a known communication report was in view. The view dims the beam. */
   servingThroughObstruction: boolean;
   forecastMinServiceable30m: number | null;
   constellationSize: number;
@@ -85,10 +85,6 @@ export function useSatellites(
   const [stats, setStats] = useState<SatelliteStats>(EMPTY_STATS);
   const [load, setLoad] = useState<EphemerisLoad>(LOADING);
   const trackerRef = useRef<StarlinkTracker | null>(null);
-  // Last serving name the picker held. Written from the 1 Hz stats tick so a
-  // slightly better neighbour cannot steal the beam between ticks — and so a
-  // location change (effect restart) starts the hold from scratch.
-  const servingHoldRef = useRef<string | null>(null);
   // What the stats interval reads the current obstruction map from, so a new map
   // does not restart the tracker. Written after commit rather than while
   // rendering, which React may repeat or discard.
@@ -127,7 +123,6 @@ export function useSatellites(
         await tracker.coarsePass();
         if (disposed) return;
         trackerRef.current = tracker;
-        servingHoldRef.current = null;
         setLoad({ locationKey, state: "active", reason: null });
 
         const updateStats = () => {
@@ -138,9 +133,7 @@ export function useSatellites(
             lookup.obstructionMap,
             lookup.dishModel,
             lookup.boresightAzimuthDeg,
-            { currentName: servingHoldRef.current },
           );
-          servingHoldRef.current = pick?.sky.name ?? null;
           setStats((previousStats) => ({
             ...previousStats,
             inViewCount: inView.length,
@@ -193,7 +186,6 @@ export function useSatellites(
       timerIds.forEach((timerId) => window.clearInterval(timerId));
       retryIds.forEach((retryId) => window.clearTimeout(retryId));
       trackerRef.current = null;
-      servingHoldRef.current = null;
     };
   }, [hasLocation, latitude, longitude, altitude, locationKey]);
 

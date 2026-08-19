@@ -18,7 +18,7 @@ import {
   buildDomePoints,
   buildStars,
   buildTerrain,
-  domeSurfaceAtSky,
+  domeSurfaceAlongRay,
   type SkySurvey,
 } from "./skyGeometry";
 import { createPrograms } from "./skyPrograms";
@@ -48,7 +48,8 @@ export interface SkyScene {
   /** Imperative sampler from the satellite feed; null while it is not active. */
   setSampler(sample: (() => SatelliteSky[]) | null): void;
   /** The likely serving satellite, drawn with a beam from the dish.
-   *  `throughObstruction` dims the beam: we had to name a sat in a red cell. */
+   *  `throughObstruction` dims the beam: we had to name a sat in a red or
+   *  unmapped cell. */
   setServing(sky: SatelliteSky | null, throughObstruction?: boolean): void;
   /** A second, light-blue "what if" beam to a tapped non-serving satellite. */
   setPreview(sky: SatelliteSky | null): void;
@@ -94,6 +95,9 @@ const FOG: [number, number, number] = [0, 0, 0];
 
 const BEAM_SERVING: [number, number, number] = [0.92, 0.95, 1.0];
 const BEAM_PREVIEW: [number, number, number] = [0.42, 0.72, 1.0];
+/** Gold LOS hit — not white (satellites), not red (obstruction), not preview blue. */
+const LOS_MARKER: [number, number, number] = [0.941, 0.769, 0.18];
+const LOS_KIND = 4;
 
 /** "#rrggbb" or "rgb(r, g, b)" → 0–1 components; null if it is neither. */
 function parseColor(value: string): [number, number, number] | null {
@@ -434,27 +438,16 @@ export function createSkyScene(
     gl.disable(gl.BLEND);
   }
 
-  function servingLookAngles(): { azimuthDeg: number; elevationDeg: number } | null {
-    const sat = frameSky.find((sky) => sky.name === servingName);
-    if (!sat) return null;
-    if (sat.topocentric && sat.sampledAtMs !== undefined) {
-      const dt = Math.min(0.25, Math.max(0, (Date.now() - sat.sampledAtMs) / 1000));
-      const { azimuthDeg, elevationDeg } = advanceLookAngles(sat.topocentric, dt);
-      return { azimuthDeg, elevationDeg };
-    }
-    return { azimuthDeg: sat.azimuthDeg, elevationDeg: sat.elevationDeg };
-  }
-
-  /** Bright marker where the serving LOS meets the dome — the white point. */
+  /**
+   * Gold marker where the serving beam punches through the dome — the same
+   * world-space ray `drawBeam` uses (dish.origin → beamTarget), not a separate
+   * az/el remap that can miss the ribbon.
+   */
   function drawLosHit(mvp: Float32Array) {
-    if (!domeVisible || !servingName) return;
-    const look = servingLookAngles();
-    if (!look) return;
-    const at = domeSurfaceAtSky(look.azimuthDeg, look.elevationDeg, survey.maxThetaDeg);
+    if (!domeVisible || !beamTarget) return;
+    const at = domeSurfaceAlongRay(dish.origin, beamTarget, survey.maxThetaDeg);
     if (!at) return;
-    // Serveable path: a larger clear (white) dot. All-red fallback: keep the
-    // obstructed colour so the hit does not read as a happy lock.
-    const kind = beamThroughObstruction ? 3 : 1;
+    const kind = LOS_KIND;
     losHitVerts[0] = at[0];
     losHitVerts[1] = at[1];
     losHitVerts[2] = at[2];
@@ -801,6 +794,7 @@ export function createSkyScene(
       ["uClear", palette.clear],
       ["uPartial", palette.partial],
       ["uObstructed", palette.obstructed],
+      ["uLos", LOS_MARKER],
     ] as Array<[string, [number, number, number]]>) {
       gl.uniform3f(gl.getUniformLocation(dotProgram, name), colour[0], colour[1], colour[2]);
     }

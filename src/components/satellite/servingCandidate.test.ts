@@ -47,6 +47,7 @@ function plant(
 const CLEAR = 1;
 const RED = 0;
 const PARTIAL = 0.85;
+const UNMAPPED = -1;
 
 describe("skyObstructionKind", () => {
   it("reads due-north mid-sky as the top half of an earth-framed map", () => {
@@ -79,6 +80,16 @@ describe("skyObstructionKind", () => {
   });
 });
 
+describe("isServeableKind", () => {
+  it("accepts only cells with a known communication report", () => {
+    expect(isServeableKind("clear")).toBe(true);
+    expect(isServeableKind("partial")).toBe(true);
+    expect(isServeableKind("obstructed")).toBe(false);
+    expect(isServeableKind("unmapped")).toBe(false);
+    expect(isServeableKind("outside")).toBe(false);
+  });
+});
+
 describe("pickServingCandidate", () => {
   it("does not pick a satellite in a red cell when a clear one is in view", () => {
     const obstruction = map(CLEAR);
@@ -90,25 +101,73 @@ describe("pickServingCandidate", () => {
     expect(pick?.throughObstruction).toBe(false);
   });
 
+  it("does not pick a satellite in an unmapped cell when a clear one is in view", () => {
+    const obstruction = map(CLEAR);
+    const blank = sat("STARLINK-UNMAPPED", 0, 70);
+    const open = sat("STARLINK-CLEAR", 180, 45);
+    plant(obstruction, blank.azimuthDeg, blank.elevationDeg, UNMAPPED);
+    const pick = pickServingCandidate([blank, open], obstruction, "rev4Standard", 0);
+    expect(pick?.sky.name).toBe("STARLINK-CLEAR");
+    expect(pick?.throughObstruction).toBe(false);
+  });
+
+  it("does not pick a satellite in an unmapped cell when a partial one is in view", () => {
+    const obstruction = map(RED);
+    const blank = sat("STARLINK-UNMAPPED", 0, 72);
+    const partial = sat("STARLINK-PARTIAL", 180, 40);
+    plant(obstruction, blank.azimuthDeg, blank.elevationDeg, UNMAPPED);
+    plant(obstruction, partial.azimuthDeg, partial.elevationDeg, PARTIAL);
+    const pick = pickServingCandidate([blank, partial], obstruction, "rev4Standard", 0);
+    expect(pick?.sky.name).toBe("STARLINK-PARTIAL");
+    expect(pick?.throughObstruction).toBe(false);
+  });
+
+  it("does not pick a satellite in a red cell when a partial one is in view", () => {
+    const obstruction = map(RED);
+    const blocked = sat("STARLINK-RED", 0, 72);
+    const partial = sat("STARLINK-PARTIAL", 90, 38);
+    plant(obstruction, partial.azimuthDeg, partial.elevationDeg, PARTIAL);
+    const pick = pickServingCandidate([blocked, partial], obstruction, "rev4Standard", 0);
+    expect(pick?.sky.name).toBe("STARLINK-PARTIAL");
+    expect(pick?.throughObstruction).toBe(false);
+  });
+
   it("rejects a preferred (dish-reported) name that sits in red", () => {
     const obstruction = map(CLEAR);
     const blocked = sat("STARLINK-REPORTED", 0, 75);
     const open = sat("STARLINK-OPEN", 90, 40);
     plant(obstruction, blocked.azimuthDeg, blocked.elevationDeg, RED);
-    const pick = pickServingCandidate([blocked, open], obstruction, "rev4Standard", 0, {
-      preferredName: blocked.name,
-    });
+    const pick = pickServingCandidate(
+      [blocked, open],
+      obstruction,
+      "rev4Standard",
+      0,
+      blocked.name,
+    );
     expect(pick?.sky.name).toBe("STARLINK-OPEN");
     expect(pick?.throughObstruction).toBe(false);
+  });
+
+  it("rejects a preferred name that sits in unmapped sky", () => {
+    const obstruction = map(CLEAR);
+    const blank = sat("STARLINK-REPORTED", 0, 75);
+    const open = sat("STARLINK-OPEN", 90, 40);
+    plant(obstruction, blank.azimuthDeg, blank.elevationDeg, UNMAPPED);
+    const pick = pickServingCandidate([blank, open], obstruction, "rev4Standard", 0, blank.name);
+    expect(pick?.sky.name).toBe("STARLINK-OPEN");
   });
 
   it("keeps a preferred name when that sky cell is clear", () => {
     const obstruction = map(CLEAR);
     const preferred = sat("STARLINK-REPORTED", 90, 40);
     const higher = sat("STARLINK-HIGH", 0, 80);
-    const pick = pickServingCandidate([higher, preferred], obstruction, "rev4Standard", 0, {
-      preferredName: preferred.name,
-    });
+    const pick = pickServingCandidate(
+      [higher, preferred],
+      obstruction,
+      "rev4Standard",
+      0,
+      preferred.name,
+    );
     expect(pick?.sky.name).toBe("STARLINK-REPORTED");
   });
 
@@ -120,15 +179,22 @@ describe("pickServingCandidate", () => {
     expect(pick?.sky.name).toBe("HIGH");
   });
 
-  it("still allows a partial (not red) cell", () => {
+  it("picks the better clear satellite each update, not last tick's name", () => {
+    const obstruction = map(CLEAR);
+    const current = sat("CURRENT", 180, 48);
+    const slightlyHigher = sat("HIGHER", 10, 55);
+    const pick = pickServingCandidate([slightlyHigher, current], obstruction, "rev4Standard", 0);
+    expect(pick?.sky.name).toBe("HIGHER");
+    expect(pick?.throughObstruction).toBe(false);
+  });
+
+  it("still allows a partial (known communication) cell", () => {
     const obstruction = map(RED);
     const partial = sat("PARTIAL", 0, 55);
     plant(obstruction, partial.azimuthDeg, partial.elevationDeg, PARTIAL);
     const pick = pickServingCandidate([partial], obstruction, "rev4Standard", 0);
     expect(pick?.sky.name).toBe("PARTIAL");
     expect(pick?.throughObstruction).toBe(false);
-    expect(isServeableKind("partial")).toBe(true);
-    expect(isServeableKind("obstructed")).toBe(false);
   });
 
   it("falls back to the highest remaining sat when every candidate is red", () => {
@@ -137,6 +203,15 @@ describe("pickServingCandidate", () => {
     const low = sat("LOW-RED", 180, 35);
     const pick = pickServingCandidate([low, high], obstruction, "rev4Standard", 0);
     expect(pick?.sky.name).toBe("HIGH-RED");
+    expect(pick?.throughObstruction).toBe(true);
+  });
+
+  it("falls back to the highest remaining sat when every candidate is unmapped", () => {
+    const obstruction = map(UNMAPPED);
+    const high = sat("HIGH-BLANK", 0, 72);
+    const low = sat("LOW-BLANK", 180, 35);
+    const pick = pickServingCandidate([low, high], obstruction, "rev4Standard", 0);
+    expect(pick?.sky.name).toBe("HIGH-BLANK");
     expect(pick?.throughObstruction).toBe(true);
   });
 
@@ -162,58 +237,6 @@ describe("pickServingCandidate", () => {
     const pick = pickServingCandidate([low, high], null, "rev4Standard", 0);
     expect(pick?.sky.name).toBe("HIGH");
     expect(pick?.throughObstruction).toBe(false);
-  });
-
-  it("first pick still prefers the best clear satellite", () => {
-    const obstruction = map(CLEAR);
-    const high = sat("HIGH", 10, 70);
-    const low = sat("LOW", 200, 30);
-    const pick = pickServingCandidate([low, high], obstruction, "rev4Standard", 0);
-    expect(pick?.sky.name).toBe("HIGH");
-    expect(pick?.throughObstruction).toBe(false);
-  });
-
-  it("stays on the current satellite when a slightly better clear one appears", () => {
-    const obstruction = map(CLEAR);
-    const current = sat("CURRENT", 180, 48);
-    const slightlyHigher = sat("HIGHER", 10, 55);
-    const pick = pickServingCandidate([slightlyHigher, current], obstruction, "rev4Standard", 0, {
-      currentName: current.name,
-    });
-    expect(pick?.sky.name).toBe("CURRENT");
-    expect(pick?.throughObstruction).toBe(false);
-  });
-
-  it("switches when the current satellite becomes red and a clear one exists", () => {
-    const obstruction = map(CLEAR);
-    const current = sat("CURRENT", 0, 70);
-    const open = sat("OPEN", 180, 40);
-    plant(obstruction, current.azimuthDeg, current.elevationDeg, RED);
-    const pick = pickServingCandidate([current, open], obstruction, "rev4Standard", 0, {
-      currentName: current.name,
-    });
-    expect(pick?.sky.name).toBe("OPEN");
-    expect(pick?.throughObstruction).toBe(false);
-  });
-
-  it("switches when the current satellite disappears from the catalog", () => {
-    const obstruction = map(CLEAR);
-    const leftover = sat("LEFTOVER", 90, 50);
-    const pick = pickServingCandidate([leftover], obstruction, "rev4Standard", 0, {
-      currentName: "GONE",
-    });
-    expect(pick?.sky.name).toBe("LEFTOVER");
-  });
-
-  it("keeps a red current satellite when every remaining candidate is red", () => {
-    const obstruction = map(RED);
-    const current = sat("CURRENT-RED", 180, 40);
-    const higherRed = sat("HIGHER-RED", 0, 75);
-    const pick = pickServingCandidate([higherRed, current], obstruction, "rev4Standard", 0, {
-      currentName: current.name,
-    });
-    expect(pick?.sky.name).toBe("CURRENT-RED");
-    expect(pick?.throughObstruction).toBe(true);
   });
 });
 

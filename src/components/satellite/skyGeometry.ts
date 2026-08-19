@@ -54,13 +54,14 @@ function decode<T extends Int16Array | Uint16Array>(
  * dish reads as standing beneath the sky instead of inside a cage. Only the dome
  * moves — the terrain, dish and compass stay put.
  */
-const DOME_LIFT = 0.18;
+export const DOME_LIFT = 0.18;
 
 /**
- * Where a geographic az/el ray meets the obstruction dome — the white
- * communication point the serving beam punches through. Same lift and
- * spherical mapping as `buildDomePoints`, so the marker sits on a cell.
- * Null when the ray misses the map cone.
+ * Where a geographic az/el direction sits on the obstruction dome. Same lift
+ * and spherical mapping as `buildDomePoints`. The serving LOS marker does
+ * **not** use this — it must ride the beam's world-space ray (see
+ * `domeSurfaceAlongRay`) or DOME_LIFT and the dish origin desynchronise it.
+ * Null when the direction misses the map cone.
  */
 export function domeSurfaceAtSky(
   azimuthDeg: number,
@@ -73,6 +74,48 @@ export function domeSurfaceAtSky(
   const azimuth = (azimuthDeg * Math.PI) / 180;
   const ring = Math.sin(zenith);
   return [ring * Math.sin(azimuth), Math.cos(zenith) + DOME_LIFT, -ring * Math.cos(azimuth)];
+}
+
+/**
+ * Where the serving beam (dish origin → satellite) punches through the dome.
+ * The dome is a unit sphere centred at `(0, DOME_LIFT, 0)` — the same shell
+ * `buildDomePoints` builds. Intersecting that sphere with the beam's actual
+ * world-space segment keeps the marker on the drawn ribbon, instead of
+ * remapping az/el onto a lifted sphere the beam never travels.
+ * Null when the segment misses the cap.
+ */
+export function domeSurfaceAlongRay(
+  origin: readonly [number, number, number],
+  target: readonly [number, number, number],
+  maxThetaDeg: number,
+): [number, number, number] | null {
+  const dx = target[0] - origin[0];
+  const dy = target[1] - origin[1];
+  const dz = target[2] - origin[2];
+  const ox = origin[0];
+  const oy = origin[1] - DOME_LIFT;
+  const oz = origin[2];
+  const a = dx * dx + dy * dy + dz * dz;
+  if (a < 1e-12) return null;
+  const b = 2 * (ox * dx + oy * dy + oz * dz);
+  const c = ox * ox + oy * oy + oz * oz - 1;
+  const disc = b * b - 4 * a * c;
+  if (disc < 0) return null;
+  const root = Math.sqrt(disc);
+  const tNear = (-b - root) / (2 * a);
+  const tFar = (-b + root) / (2 * a);
+  const maxTheta = (maxThetaDeg * Math.PI) / 180;
+  const hitAt = (t: number): [number, number, number] | null => {
+    if (t <= 1e-6 || t > 1 + 1e-6) return null;
+    const x = origin[0] + t * dx;
+    const y = origin[1] + t * dy;
+    const z = origin[2] + t * dz;
+    const zenith = Math.acos(Math.min(1, Math.max(-1, y - DOME_LIFT)));
+    if (zenith > maxTheta) return null;
+    return [x, y, z];
+  };
+  // First intersection along the segment that still sits on the survey cap.
+  return hitAt(tNear) ?? hitAt(tFar);
 }
 
 /** The envelope's resolution: 72 spokes of 5°, widened across ±3 of them. */

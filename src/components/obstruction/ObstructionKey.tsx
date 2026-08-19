@@ -42,6 +42,7 @@ export function ObstructionKey({
       <LegendEntry color='var(--sky-partial)' label='Partial' />
       <LegendEntry color='var(--sky-obstructed)' label='Obstructions' />
       {withServing && <LegendEntry color='var(--chart-warm)' label='Serving satellite' />}
+      {withServing && <LegendEntry color='#f0c42e' label='Line of sight' />}
       {withServing && <LegendEntry color='#5eb0ff' label='Preview link' />}
     </div>
   );
@@ -128,8 +129,8 @@ export function ObstructionStats({
             }
             tip={
               stats.servingThroughObstruction
-                ? "Every serviceable satellite sits in a red (obstructed) cell of the dish's map. This is the highest one left — a guess, not a confident lock."
-                : "Our best guess at the satellite your dish is talking to right now — held while that sky cell stays usable, inferred from live orbits. A slightly higher neighbour does not steal the beam."
+                ? "Every serviceable satellite sits in a red (obstructed) or unmapped cell of the dish's map — no known communication report. This is the highest one left — a guess, not a confident lock."
+                : "Our best guess at the satellite your dish is talking to right now, inferred from live orbits and cells with a known communication report (clear or partial). The highest eligible bird wins each update."
             }
           />
         </>
