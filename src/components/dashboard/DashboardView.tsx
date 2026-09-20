@@ -23,6 +23,7 @@ import {
 import { DetailsModal } from "../ui/details-modal";
 import { StatDetailPanel } from "./StatDetailPanel";
 import { formatThroughputLabel, formatThroughputTick } from "../../lib/format";
+import { AppPrompts } from "../shared/AppPrompts";
 
 const CHART_TIME_RANGES: { label: string; minutes: number }[] = [
   { label: "15M", minutes: 15 },
@@ -156,7 +157,7 @@ export function DashboardView({
       unit: "ms",
       caption:
         !latencyQuality.unavailable && latencyQuality.data ? (
-          <span className='flex w-full items-center justify-between gap-2'>
+          <span className='flex w-full items-center justify-between gap-2 whitespace-nowrap'>
             <span>
               Quality:{" "}
               <span className='text-[13px] font-semibold text-foreground'>
@@ -170,8 +171,10 @@ export function DashboardView({
                 {latencyQuality.data.grade}
               </span>
             </span>
-            <span aria-hidden>·</span>
-            <span className='flex-none'>
+            <span aria-hidden className='max-[1300px]:hidden'>
+              ·
+            </span>
+            <span className='flex-none max-[1300px]:hidden'>
               {latencyQuality.data.dish.p95 !== null
                 ? `${latencyQuality.data.dish.p95.toFixed(0)} ms p95`
                 : "no data"}
@@ -211,6 +214,8 @@ export function DashboardView({
 
   return (
     <main className='mx-auto flex max-w-[1400px] flex-col gap-3.5 px-6 pt-3.5 pb-20 animate-[rise_400ms_ease_both]'>
+      <AppPrompts />
+
       {/* Stat tiles */}
       <section className='grid grid-cols-6 gap-3.5 max-[1080px]:grid-cols-3'>
         {statTiles.map((tile) => (
