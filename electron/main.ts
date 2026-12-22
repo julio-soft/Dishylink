@@ -26,22 +26,25 @@ import {
   handleApiRequest,
   onAlertTransitions,
   onThroughput,
+  saveCollector,
   setLiveThroughputEnabled,
   type ThroughputSample,
 } from "./collector";
 import { startCloud, handleCloudRequest, signIn } from "./cloud";
 import { hostIdentity, rememberSelfDevice } from "./selfDevice";
-import { normalizeIpAddress, type RouterAddress } from "../core/ipAddress";
-import { ROUTER_LAN_ADDRESS } from "../core/dishClient";
+import { normalizeIpAddress, type DishAddress, type RouterAddress } from "../core/ipAddress";
+import { DISH_LAN_ADDRESS, ROUTER_LAN_ADDRESS } from "../core/dishClient";
 import { preferences, setPreference, onPreferencesChanged, type WindowBounds } from "./preferences";
 import {
   describeTransition,
   NotificationThrottle,
   notificationsRequested,
   notificationsProblem,
-  NOTIFICATIONS_ON_CONFIRMATION,
+  notificationsOnConfirmation,
   type NotificationState,
 } from "../core/alertNotification";
+import { isSupportedLocale } from "../core/i18n/locale";
+import { t, setLocale, onLocaleChanged } from "./i18n";
 import {
   NOTIFICATION_STATE_CHANNEL,
   MENUBAR_THROUGHPUT_CHANNEL,
@@ -63,6 +66,7 @@ import {
   hideThroughputWidget,
 } from "./throughputWidget";
 import { startUpdateChecks, updateState, onUpdateStateChanged } from "./updater";
+import { allowYoutubeEmbeds } from "./youtubeEmbed";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const rendererRoot = join(here, "../dist");
@@ -155,8 +159,6 @@ const devServerUrl = process.env.VITE_DEV_SERVER_URL;
 
 let mainWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
-// The 18×18 app mark, restored when the two-line throughput image is cleared.
-let trayIdleIcon: NativeImage | null = null;
 
 const NOTIFY_ITEM_ID = "notify-alerts";
 const NOTIFY_REASON_ITEM_ID = "notify-alerts-reason";
@@ -188,8 +190,8 @@ let latestThroughput: ThroughputSample | null = null;
 // quiet one (minimized, occluded, or closed) and hand the poll to the recorder.
 let lastRendererReportMs = 0;
 let throughputStaleTimer: ReturnType<typeof setInterval> | null = null;
-// Skip tray.setImage when the two-line PNG hasn't changed — replacing it every
-// second can flicker the status item.
+// What the macOS tray is showing, so an unchanged reading repaints nothing —
+// replacing the image every second can flicker the status item.
 let lastDarwinThroughputIconKey = "";
 
 // Why the last notification failed, or null while they're arriving. Learned by
@@ -243,7 +245,7 @@ function createWindow(): void {
     ...(restoredBounds ? { x: savedBounds.x, y: savedBounds.y } : {}),
     minWidth: 800,
     minHeight: 700,
-    title: "Dishylink — Starlink Companion Desktop App (Unofficial)",
+    title: t("desktop.windowTitle"),
     titleBarStyle: "hiddenInset",
     show: false,
     // Matches index.css's dark --page. Electron's own default is white, which the
@@ -316,20 +318,33 @@ function macTrayImage() {
 
 function createTray(): void {
   if (process.platform === "darwin") {
-    trayIdleIcon = macTrayImage();
+    tray = new Tray(macTrayImage());
   } else {
     const image = nativeImage.createFromPath(iconPath);
-    trayIdleIcon = image.isEmpty() ? image : image.resize({ width: 18, height: 18 });
+    tray = new Tray(image.isEmpty() ? image : image.resize({ width: 18, height: 18 }));
   }
-  tray = new Tray(trayIdleIcon);
   tray.setToolTip("Dishylink");
+  let menu = buildTrayMenu();
+  // The labels are translated text, so the menu is rebuilt when the window
+  // reports a new language; the items it holds are re-resolved from the new one.
+  onLocaleChanged(() => {
+    menu = buildTrayMenu();
+    publishNotificationState();
+  });
+  // Left click opens the app; right click shows the menu (setContextMenu would make a
+  // left click open the menu too on macOS).
+  tray.on("click", showWindow);
+  tray.on("right-click", () => tray?.popUpContextMenu(menu));
+}
+
+function buildTrayMenu(): Menu {
   const menu = Menu.buildFromTemplate([
-    { label: "Open Dishylink", click: showWindow },
+    { label: t("desktop.openApp"), click: showWindow },
     { type: "separator" },
     {
       // Alerting runs when no window is open, so it must be switchable from the tray.
       id: NOTIFY_ITEM_ID,
-      label: "Notify Me About Alerts",
+      label: t("desktop.notifyMe"),
       type: "checkbox",
       // Opening value only; the checkbox owns its `checked` after this, and later
       // values are written by publishNotificationState.
@@ -338,11 +353,10 @@ function createTray(): void {
         setPreference("notifications", item.checked);
         // Enabling posts one immediately: on macOS the first notification raises the
         // permission prompt and proves the channel works.
-        if (item.checked)
-          void postNotification(
-            NOTIFICATIONS_ON_CONFIRMATION.title,
-            NOTIFICATIONS_ON_CONFIRMATION.body,
-          ).catch(() => {});
+        if (item.checked) {
+          const confirmation = notificationsOnConfirmation(t);
+          void postNotification(confirmation.title, confirmation.body).catch(() => {});
+        }
       },
     },
     {
@@ -360,8 +374,8 @@ function createTray(): void {
             id: THROUGHPUT_ITEM_ID,
             label:
               process.platform === "darwin"
-                ? "Show Throughput in Menu Bar"
-                : "Show Throughput in Taskbar",
+                ? t("desktop.showThroughputMenuBar")
+                : t("desktop.showThroughputTaskbar"),
             type: "checkbox" as const,
             checked: preferences().menuBarThroughput,
             click: (item: MenuItem) => setPreference("menuBarThroughput", item.checked),
@@ -372,7 +386,7 @@ function createTray(): void {
       ? [
           {
             id: HIDE_ICON_ITEM_ID,
-            label: "Hide Menu Bar Icon",
+            label: t("desktop.hideMenuBarIcon"),
             type: "checkbox" as const,
             checked: preferences().hideTrayIcon,
             visible: preferences().menuBarThroughput,
@@ -382,13 +396,13 @@ function createTray(): void {
       : []),
     {
       // openAsHidden + the wasOpenedAtLogin check below start collection with no window.
-      label: "Start at Login",
+      label: t("desktop.startAtLogin"),
       type: "checkbox",
       checked: app.getLoginItemSettings().openAtLogin,
       click: (item) => app.setLoginItemSettings({ openAtLogin: item.checked, openAsHidden: true }),
     },
     { type: "separator" },
-    { label: "Quit Dishylink", role: "quit" },
+    { label: t("desktop.quit"), role: "quit" },
   ]);
   notifyItem = menu.getMenuItemById(NOTIFY_ITEM_ID);
   notifyReasonItem = menu.getMenuItemById(NOTIFY_REASON_ITEM_ID);
@@ -396,10 +410,7 @@ function createTray(): void {
   hideIconItem = menu.getMenuItemById(HIDE_ICON_ITEM_ID);
   applyMenuBarThroughput();
   updateThroughputWatchdog();
-  // Left click opens the app; right click shows the menu (setContextMenu would make a
-  // left click open the menu too on macOS).
-  tray.on("click", showWindow);
-  tray.on("right-click", () => tray?.popUpContextMenu(menu));
+  return menu;
 }
 
 /** macOS menu-bar height in logical points, from the primary display's work area. */
@@ -409,13 +420,15 @@ function macMenuBarLogicalHeight(): number {
   return fromWorkArea > 0 ? fromWorkArea : MENU_BAR_LOGICAL_HEIGHT;
 }
 
-/** Clear the two-line throughput image and put the styled app mark back. */
+/** Put the styled app mark back in place of the two-line throughput image. */
 function clearDarwinThroughputIcon(): void {
   if (tray === null) return;
-  lastDarwinThroughputIconKey = "";
+  // Called with every reading while the readout is off; the image is a file to decode.
+  const key = `idle|${preferences().trayIconStyle}`;
+  if (key === lastDarwinThroughputIconKey) return;
+  lastDarwinThroughputIconKey = key;
   tray.setTitle("");
-  const idle = process.platform === "darwin" ? macTrayImage() : trayIdleIcon;
-  if (idle !== null) tray.setImage(idle);
+  tray.setImage(macTrayImage());
   tray.setToolTip("Dishylink");
 }
 
@@ -613,8 +626,8 @@ function registerCloudHandlers(): void {
  *  a binary it can't verify. */
 function undeliverableReason(): string {
   return app.isPackaged
-    ? "macOS isn’t delivering notifications — allow Dishylink under System Settings ▸ Notifications."
-    : "Native notifications need the installed Dishylink app; a dev run can’t post them.";
+    ? t("desktop.notificationsUndeliverable")
+    : t("desktop.notificationsDevRun");
 }
 
 /** The one notification answer every surface renders: stored request + channel as last
@@ -699,7 +712,7 @@ function startAlertNotifications(): void {
     // Only an explicit yes; an unseeded preference is unknown, not consent.
     if (preferences().notifications !== true) return;
     for (const transition of transitions) {
-      const notification = describeTransition(transition);
+      const notification = describeTransition(transition, t);
       if (!notification) continue;
       // Stamped from the reading, so a flapping link is rate-limited by device time.
       if (!throttle.allow(notification.key, transition.atMs)) continue;
@@ -718,6 +731,11 @@ function registerHostHandlers(): void {
   // from the host's own interfaces, plus the roster entry a window on the router's
   // network has since matched to them.
   ipcMain.handle("get-self-identity", () => hostIdentity());
+  // The window reports the interface language it uses; main follows, so the tray
+  // menu and the notifications it posts with no window open read the same way.
+  ipcMain.on("set-locale", (_event, locale: unknown) => {
+    if (isSupportedLocale(locale)) setLocale(locale);
+  });
   // Written whenever the window resolves this machine on a roster read over the LAN.
   ipcMain.handle("remember-self-device", (_event, clientId: unknown) => {
     if (typeof clientId === "number") rememberSelfDevice(clientId);
@@ -732,12 +750,23 @@ function registerHostHandlers(): void {
     setPreference("routerAddress", normalized);
     return routerAddress();
   });
+  ipcMain.handle("get-dish-address", () => dishAddress());
+  ipcMain.handle("set-dish-address", (_event, address: string | null): DishAddress | null => {
+    const normalized = address === null ? null : normalizeIpAddress(address);
+    if (address !== null && normalized === null) return null;
+    setPreference("dishAddress", normalized);
+    return dishAddress();
+  });
 }
 
 /** The window shows the default as a placeholder, so it is told it rather than
  *  keeping its own copy that could drift from what this process actually dials. */
 function routerAddress(): RouterAddress {
   return { router: preferences().routerAddress, routerDefault: ROUTER_LAN_ADDRESS };
+}
+
+function dishAddress(): DishAddress {
+  return { dish: preferences().dishAddress, dishDefault: DISH_LAN_ADDRESS };
 }
 
 function registerExternalLinkHandler(): void {
@@ -828,6 +857,7 @@ void app.whenReady().then(async () => {
   // signed in and its own limits unenforceable.
   startCloud(rendererRoot, devServerUrl ? resolve(process.cwd(), ".starlink-cookie") : undefined);
   registerCloudHandlers();
+  allowYoutubeEmbeds();
   // A dev server runs its own recorder; a second collector here would double-poll
   // the dish.
   if (!devServerUrl) {
@@ -854,5 +884,8 @@ void app.whenReady().then(async () => {
 // Lives in the tray after its window closes, so collection keeps running; quits only
 // via the tray's Quit. Hence no quit on window-all-closed.
 app.on("window-all-closed", () => {});
+
+// The recorder saves its large files only every ten minutes.
+app.on("will-quit", saveCollector);
 
 app.on("activate", showWindow);

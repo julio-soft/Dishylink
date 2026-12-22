@@ -8,6 +8,7 @@ import { useCallback, useEffect, useState } from "react";
 import type { MeterCycle } from "@core/dataMeter";
 import type { DeviceGroup, GroupAllowanceMode } from "@core/deviceGroup";
 import { formatScheduleParam, type Schedule } from "@core/schedule";
+import i18n from "../i18n";
 import { apiRequest } from "../lib/apiHost";
 import { cycleParams, refreshMeterIndicators } from "./useDataMeter";
 
@@ -30,8 +31,10 @@ export interface DeviceGroups {
   pauseEnforceable: boolean;
   loading: boolean;
   error: string | null;
-  save: (terms: DeviceGroupTerms) => Promise<void>;
-  remove: (groupId: string) => Promise<void>;
+  /** Each resolves to whether the recorder took the write; a refusal is also
+   *  left in `error`. */
+  save: (terms: DeviceGroupTerms) => Promise<boolean>;
+  remove: (groupId: string) => Promise<boolean>;
 }
 
 export function useDeviceGroups(): DeviceGroups {
@@ -52,7 +55,7 @@ export function useDeviceGroups(): DeviceGroups {
       setPauseEnforceable(body.pauseEnforceable === true);
       setError(null);
     } catch {
-      setError("The recorder isn’t answering, so groups can’t be read or changed.");
+      setError(i18n.t("errors.recorderNotAnsweringGroups"));
     } finally {
       setLoading(false);
     }
@@ -72,13 +75,15 @@ export function useDeviceGroups(): DeviceGroups {
   }, [load]);
 
   const write = useCallback(
-    async (path: string, method = "POST") => {
+    async (path: string, method = "POST"): Promise<boolean> => {
       try {
         const response = await apiRequest(path, { method });
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
         setError(null);
+        return true;
       } catch {
-        setError("The recorder refused the change.");
+        setError(i18n.t("rules.recorderRefused"));
+        return false;
       } finally {
         // A group write is what sets its members' rules, and nothing polling
         // those knows it happened.
@@ -103,15 +108,14 @@ export function useDeviceGroups(): DeviceGroups {
           : { countdown: String(Math.round(terms.countdownMs)) }),
         ...(terms.schedule === undefined ? {} : { schedule: formatScheduleParam(terms.schedule) }),
       });
-      await write(`/api/clients/groups?${query.toString()}`);
+      return write(`/api/clients/groups?${query.toString()}`);
     },
     [write],
   );
 
   const remove = useCallback(
-    async (groupId: string) => {
-      await write(`/api/clients/groups?group=${encodeURIComponent(groupId)}`, "DELETE");
-    },
+    async (groupId: string) =>
+      write(`/api/clients/groups?group=${encodeURIComponent(groupId)}`, "DELETE"),
     [write],
   );
 

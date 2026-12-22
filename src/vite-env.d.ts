@@ -9,6 +9,11 @@ interface RouterAddress {
   routerDefault: string;
 }
 
+interface DishAddress {
+  dish: string | null;
+  dishDefault: string;
+}
+
 // Exposed by the Electron preload bridge; absent in the browser and extension.
 interface Window {
   dishlink?: {
@@ -18,6 +23,9 @@ interface Window {
     platform: string;
     // The renderer has no shell access, so opening links crosses to main.
     openExternal: (url: string) => void;
+    // Tells main which interface language this window uses, so its tray menu
+    // and notifications match.
+    setLocale?: (locale: string) => void;
     signIn: () => Promise<{ ok: boolean; message?: string }>;
     cloud: (request: {
       path: string;
@@ -36,6 +44,8 @@ interface Window {
     // rendering there.
     routerAddress?: () => Promise<RouterAddress>;
     setRouterAddress?: (address: string | null) => Promise<RouterAddress | null>;
+    dishAddress?: () => Promise<DishAddress>;
+    setDishAddress?: (address: string | null) => Promise<DishAddress | null>;
     // The throughput-readout controls — macOS menu bar or Windows taskbar —
     // exposed by the preload only on those platforms, so they are optional, and
     // the settings toggle renders only where `setMenuBarThroughput` is present.

@@ -15,14 +15,18 @@ describe("support menu links", () => {
       githubSponsors: "https://github.com/sponsors/daveyhert",
       buyMeACoffee: "https://buymeacoffee.com/daveyhert",
       patreon: "https://www.patreon.com/DaveyHert",
-      latestRelease: "https://github.com/DaveyHert/dishylink/releases/latest",
+      downloadPage: "https://dishylink.com/#get",
+      releaseNotes: "https://github.com/DaveyHert/dishylink/blob/master/CHANGELOG.md",
       reportIssue: "https://github.com/DaveyHert/dishylink/issues/new?labels=bug",
-      requestFeature: "https://github.com/DaveyHert/dishylink/issues/new?labels=enhancement",
+      requestFeature: "https://buymeacoffee.com/daveyhert/e/591024",
       contact: "mailto:hello@dishylink.com",
       x: "https://x.com/daveyhert",
       linkedin: "http://linkedin.com/in/daveyhert/",
       privacyPolicy: "https://github.com/DaveyHert/dishylink/blob/master/PRIVACY.md",
       disclaimer: "https://github.com/DaveyHert/dishylink/blob/master/DISCLAIMER.md",
+      jobmateFromSupportMenu:
+        "https://usejobmate.com/?utm_source=dishylink&utm_medium=app&utm_content=support_menu",
+      jobmateVideo: "https://youtu.be/BxpOIzJBlg8",
     });
   });
 });

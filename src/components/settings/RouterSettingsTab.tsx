@@ -1,7 +1,8 @@
-// Router information and maintenance — the Router half of the settings panel.
-// Read-mostly by design: the one write here is a reboot.
+// Router information, WiFi networks and maintenance: the Router half of the
+// settings panel.
 
-import { useMemo, useState } from "react";
+import { useEffect, useState } from "react";
+import { useTranslation } from "react-i18next";
 import { Callout } from "@/components/ui/callout";
 import { Loading } from "@/components/ui/loading";
 import { DishClient, type WifiNetworkConfigJson } from "@core/dishClient";
@@ -10,34 +11,21 @@ import { Badge } from "@/components/ui/badge";
 import { CollapsibleSection, DangerAction, SectionLabel, SettingRow } from "./settingsChrome";
 import { RouterAddressRow } from "./RouterAddressRow";
 import { CustomDnsSection } from "./CustomDnsSection";
-import { SubnetSection } from "./SubnetSection";
+import { NetworksSection } from "./NetworksSection";
+import { ApplyingNetworkSettings } from "./ApplyingNetworkSettings";
 import { BypassSection } from "./BypassSection";
 import type { CloudAccount } from "../../lib/starlinkCloud";
-import { routerAddressForSubnet } from "@core/routerConfigUpdate";
+import {
+  networkChangeVisible,
+  routerAddressForSubnet,
+  type NetworkChange,
+} from "@core/routerNetworks";
 import { routerAddressHost } from "../../lib/routerAddressHost";
 import { applyRouterConfigUpdate } from "../../lib/routerConfigUpdate";
-import { useCloudAccount, useCloudRouterSubnet } from "../../hooks/useCloudAccount";
+import { useCloudAccount } from "../../hooks/useCloudAccount";
 import { useRouterAddressState } from "../../hooks/useRouterAddress";
 import { routerPresence } from "@core/routerPresence";
 import type { DishStatusJson } from "@core/dishClient";
-
-/** SSIDs with the bands each is broadcast on. One network can appear on several
- *  radios, so they are folded by name rather than listed once per radio. */
-function ssidsWithBands(wifiConfig: WifiNetworkConfigJson | null): [string, string[]][] {
-  const sets = wifiConfig?.networks?.flatMap((network) => network.basicServiceSets ?? []) ?? [];
-  const byName = new Map<string, string[]>();
-  for (const set of sets) {
-    if (!set.ssid) continue;
-    const bands = byName.get(set.ssid) ?? [];
-    if (set.band) {
-      bands.push(
-        set.band.replace("RF_", "").replace("GHZ", " GHz").replace("5 GHz_HIGH", "5 GHz hi"),
-      );
-    }
-    byName.set(set.ssid, bands);
-  }
-  return [...byName.entries()];
-}
 
 /** The controller's bypass state, or null when the account has not said. A mesh
  *  node reports as a router too and is never the bypassed one, so the controller
@@ -48,6 +36,15 @@ function controllerBypassed(account: CloudAccount | null): boolean | null {
   }
   return null;
 }
+
+/** How long to wait for the read after a reload before saying it never came. */
+const READ_BACK_TIMEOUT_MS = 20_000;
+
+/** A networks change from the moment it is sent until a read shows whether it took. */
+type NetworksCheck =
+  | { phase: "applying"; change: NetworkChange }
+  | { phase: "reading"; change: NetworkChange; configBefore: WifiNetworkConfigJson | null }
+  | { phase: "done"; verdict: "applied" | "missing" | "unread" };
 
 export function RouterSettingsTab({
   wifiConfig,
@@ -70,10 +67,10 @@ export function RouterSettingsTab({
    *  A write that takes it down is covered by the read on its return instead. */
   onConfigChanged: () => void;
 }) {
-  const ssids = useMemo(() => ssidsWithBands(wifiConfig), [wifiConfig]);
+  const { t } = useTranslation();
   const meshNodes = Object.values(wifiConfig?.meshConfigs ?? {});
   const [addresses, setAddresses] = useRouterAddressState();
-  // The DNS and subnet writes have no local path, so the controls are disabled up
+  // The DNS and network writes have no local path, so the controls are disabled up
   // front rather than failing at the moment Save is pressed.
   const account = useCloudAccount(true);
   const accountConnected = account.status === "ready";
@@ -84,12 +81,6 @@ export function RouterSettingsTab({
   // Read from the account rather than the router: a bypassed router answers
   // nothing on the LAN, so `wifiConfig` is silent exactly when the answer is yes.
   const bypassed = controllerBypassed(account.data);
-  // Whichever read landed already carries it; the dedicated subnet route is only
-  // for when neither did.
-  const configSubnet = wifiConfig?.networks?.[0]?.ipv4 ?? null;
-  const { data: cloudSubnet, reload: rereadCloudSubnet } = useCloudRouterSubnet(
-    accountConnected && configSubnet === null,
-  );
   // Only the rows that ask the router something wait on it. The address is how a
   // silent router gets found again, so it stays live through every state below.
   const answering = routerReachable !== null && !unreachable && wifiConfig !== null;
@@ -99,39 +90,114 @@ export function RouterSettingsTab({
   const configKnown = wifiConfig !== null && (answering || viaAccount);
   const showDns = configKnown && !wifiConfig?.customDnsDisabled;
 
+  // Held here rather than beside the network list: the reload takes this
+  // machine's WiFi down with it, and the list unmounts while the router is silent.
+  const [networksCheck, setNetworksCheck] = useState<NetworksCheck | null>(null);
+  if (
+    networksCheck?.phase === "reading" &&
+    wifiConfig !== null &&
+    wifiConfig !== networksCheck.configBefore
+  ) {
+    setNetworksCheck({
+      phase: "done",
+      verdict: networkChangeVisible(networksCheck.change, wifiConfig.networks)
+        ? "applied"
+        : "missing",
+    });
+  }
+  const readingBack = networksCheck?.phase === "reading";
+  useEffect(() => {
+    if (!readingBack) return;
+    const timeoutId = window.setTimeout(
+      () =>
+        setNetworksCheck((check) =>
+          check?.phase === "reading" ? { phase: "done", verdict: "unread" } : check,
+        ),
+      READ_BACK_TIMEOUT_MS,
+    );
+    return () => window.clearTimeout(timeoutId);
+  }, [readingBack]);
+
+  const verdictCopy = {
+    applied: t("networks.checkApplied"),
+    missing: t("networks.checkMissing"),
+    unread: t("networks.checkUnread"),
+  };
+
   return (
     <>
-      {routerReachable === null && <Loading message='Contacting the router…' />}
+      {routerReachable === null && <Loading message={t("settings.contactingRouter")} />}
       {/* Branch on the diagnosis rather than on `routerReachable` again: it is
           derived from that same flag, so this cannot render an empty callout. */}
       {unreachable && <Callout tone='error'>{unreachable.message}</Callout>}
 
+      {networksCheck?.phase === "applying" && (
+        <ApplyingNetworkSettings
+          onDone={() => {
+            setNetworksCheck({
+              phase: "reading",
+              change: networksCheck.change,
+              configBefore: wifiConfig,
+            });
+            onConfigChanged();
+          }}
+        />
+      )}
+      {networksCheck?.phase === "done" && (
+        <Callout
+          tone={networksCheck.verdict === "applied" ? "info" : "error"}
+          onDismiss={() => setNetworksCheck(null)}
+          dismissLabel={t("common.close")}
+          className='mt-3'
+        >
+          {verdictCopy[networksCheck.verdict]}
+        </Callout>
+      )}
+
       {configKnown && (
         <>
-          <SectionLabel>Networks</SectionLabel>
-          {ssids.map(([ssid, bands]) => (
-            <SettingRow
-              key={ssid}
-              title={ssid}
-              caption='WPA2 · password managed in the Starlink app'
-            >
-              {[...new Set(bands)].map((band) => (
-                <Badge key={band}>{band}</Badge>
-              ))}
-            </SettingRow>
-          ))}
+          <SectionLabel>{t("settings.networks")}</SectionLabel>
+          <NetworksSection
+            networks={wifiConfig?.networks ?? []}
+            disabled={!accountConnected || networksCheck?.phase === "applying"}
+            onApply={async (update) => {
+              await applyRouterConfigUpdate(update);
+              // The router is about to answer somewhere else, and this is the
+              // setting that decides where the app looks for it.
+              const change = update.change;
+              const main = wifiConfig?.networks?.[0];
+              if (
+                change.action === "edit" &&
+                change.subnet !== undefined &&
+                change.domain === main?.domain &&
+                change.subnet !== main?.ipv4
+              ) {
+                const updatedAddresses = await routerAddressHost()?.write(
+                  routerAddressForSubnet(change.subnet),
+                );
+                if (updatedAddresses?.ok) setAddresses(updatedAddresses.addresses);
+              }
+              setNetworksCheck({ phase: "applying", change });
+            }}
+          />
 
           {meshNodes.length > 0 && (
             <>
-              <SectionLabel>Mesh nodes</SectionLabel>
+              <SectionLabel>{t("settings.meshNodes")}</SectionLabel>
               {meshNodes.map((node, nodeIndex) => (
                 <SettingRow
                   key={nodeIndex}
-                  title={node.displayName ?? "Mesh node"}
-                  caption={node.hardwareVersion ? `hardware ${node.hardwareVersion}` : undefined}
+                  title={node.displayName ?? t("settings.meshNode")}
+                  caption={
+                    node.hardwareVersion
+                      ? t("settings.meshHardware", { version: node.hardwareVersion })
+                      : undefined
+                  }
                 >
                   <Badge tone={node.auth !== "MESH_AUTH_TRUSTED" ? "critical" : "neutral"}>
-                    {node.auth === "MESH_AUTH_TRUSTED" ? "trusted" : (node.auth ?? "unknown")}
+                    {node.auth === "MESH_AUTH_TRUSTED"
+                      ? t("settings.meshTrusted")
+                      : (node.auth ?? t("common.unknown"))}
                   </Badge>
                 </SettingRow>
               ))}
@@ -140,8 +206,8 @@ export function RouterSettingsTab({
 
           {wifiConfig?.boot?.evenSideSoftwareVersion && (
             <SettingRow
-              title='Router firmware'
-              caption={`country ${wifiConfig.countryCode ?? "—"}`}
+              title={t("settings.routerFirmware")}
+              caption={t("settings.routerCountry", { country: wifiConfig.countryCode ?? "—" })}
             >
               <span className='font-mono text-[12px] text-muted-foreground tabular-nums'>
                 {wifiConfig.boot.evenSideSoftwareVersion}
@@ -151,51 +217,47 @@ export function RouterSettingsTab({
         </>
       )}
 
-      <SectionLabel>Maintenance</SectionLabel>
+      <SectionLabel>{t("settings.maintenance")}</SectionLabel>
       <DangerAction
-        title='Reboot router'
-        caption={
-          answering
-            ? "WiFi drops for a minute or two; the dish stays up"
-            : "Unavailable until the router answers"
-        }
-        buttonLabel='Reboot'
-        slideLabel='Slide to reboot router'
-        confirmLabel='Reboot router'
+        title={t("settings.rebootRouter")}
+        caption={answering ? t("settings.rebootRouterDesc") : t("settings.routerUnavailable")}
+        buttonLabel={t("settings.reboot")}
+        slideLabel={t("settings.slideRebootRouter")}
+        confirmLabel={t("settings.rebootRouter")}
         disabled={!answering}
         onRun={async () => {
           const routerClient = await DishClient.load("router");
           await routerClient.reboot();
-          return "Reboot sent — the router is restarting.";
+          return t("settings.rebootRouterSent");
         }}
       />
       <DangerAction
-        title='Factory reset router'
+        title={t("settings.factoryResetRouter")}
         caption={
           answering || accountConnected
-            ? "Wipes the WiFi name, password and every router setting. Not reversible."
-            : "Needs the router on this network, or your Starlink account"
+            ? t("settings.factoryResetRouterDesc")
+            : t("settings.factoryResetRouterNeeds")
         }
-        buttonLabel='Factory reset'
-        slideLabel='Slide to factory reset the router'
-        confirmLabel='Factory reset router'
-        warning='Factory reset will clear your WiFi network name, password, and other settings. This will interrupt your service until you set it up again.'
+        buttonLabel={t("settings.factoryReset")}
+        slideLabel={t("settings.slideFactoryResetRouter")}
+        confirmLabel={t("settings.factoryResetRouter")}
+        warning={t("settings.factoryResetRouterWarning")}
         disabled={!answering && !accountConnected}
         onRun={async () => {
           // A bypassed router is off the LAN, which is exactly when a reset is
           // wanted: the account reaches it there and nothing local does.
           if (!answering) {
             await applyRouterConfigUpdate({ kind: "factoryReset" });
-            return "Factory reset sent through your Starlink account — the router is wiping and restarting.";
+            return t("settings.factoryResetRouterSentViaAccount");
           }
           await (await DishClient.load("router")).factoryReset();
-          return "Factory reset sent — the router is wiping and restarting.";
+          return t("settings.factoryResetRouterSent");
         }}
       />
-      <CollapsibleSection title='Advanced'>
+      <CollapsibleSection title={t("settings.advanced")}>
         {addresses && (
           <>
-            <SectionLabel>Connection</SectionLabel>
+            <SectionLabel>{t("settings.connection")}</SectionLabel>
             <RouterAddressRow
               addresses={addresses}
               onChanged={(next) => {
@@ -207,7 +269,7 @@ export function RouterSettingsTab({
         )}
         {showDns && (
           <>
-            <SectionLabel>DNS</SectionLabel>
+            <SectionLabel>{t("settings.dns")}</SectionLabel>
             <CustomDnsSection
               nameservers={wifiConfig?.nameservers ?? []}
               disabled={!accountConnected}
@@ -218,22 +280,7 @@ export function RouterSettingsTab({
             />
           </>
         )}
-        <SectionLabel>Network</SectionLabel>
-        <SubnetSection
-          currentSubnet={configSubnet ?? cloudSubnet}
-          disabled={!accountConnected}
-          onSave={async (subnet, password) => {
-            await applyRouterConfigUpdate({ kind: "subnet", password, subnet });
-            // The router is about to answer somewhere else, and this is the
-            // setting that decides where the app looks for it.
-            const updatedAddresses = await routerAddressHost()?.write(
-              routerAddressForSubnet(subnet),
-            );
-            if (updatedAddresses?.ok) setAddresses(updatedAddresses.addresses);
-            rereadCloudSubnet();
-          }}
-        />
-        <SectionLabel>Bypass</SectionLabel>
+        <SectionLabel>{t("settings.bypass")}</SectionLabel>
         <BypassSection
           reported={bypassed}
           routerAnswering={answering}

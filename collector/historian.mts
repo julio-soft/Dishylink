@@ -12,24 +12,14 @@
 //
 // Run: npm run historian   (foreground; see collector/README for always-on setup)
 
-import {
-  closeSync,
-  existsSync,
-  mkdirSync,
-  openSync,
-  readFileSync,
-  renameSync,
-  statSync,
-  unlinkSync,
-  writeFileSync,
-  writeSync,
-} from "node:fs";
+import { existsSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { networkInterfaces } from "node:os";
 import {
-  identityFromEnv,
   resolveHostIdentity,
+  routerSearchAddressesFromEnv,
   type HostNetworkIdentity,
+  ownAddresses,
 } from "../core/hostNetworkIdentity.ts";
 import { clientIsHost } from "../core/routerClientUpdate.ts";
 import { join, resolve } from "node:path";
@@ -38,8 +28,11 @@ import { FileDescriptorSetSchema } from "@bufbuild/protobuf/wkt";
 import { grpcWebUnaryCall } from "../core/grpcWeb.ts";
 import { routerPresence, type RouterPresence } from "../core/routerPresence.ts";
 import type { DishStatusJson } from "../core/dishClient.ts";
-import { createRouterOrigins } from "../core/routerEndpoint.ts";
+import { dialRouter } from "../core/routerDial.ts";
+import { createRouterOrigins, routerFailureKind } from "../core/routerEndpoint.ts";
+import { dishHandleUrlFrom } from "../core/dishEndpoint.ts";
 import { readDevRouterAddress } from "./devRouterAddress.mts";
+import { readDevDishAddress } from "./devDishAddress.mts";
 import {
   decodeHistoryWindow,
   decodeOutageEvents,
@@ -58,13 +51,24 @@ import { foldSamplesToLatencyMinutes } from "../core/latencyBuckets.ts";
 import { summarizeLatency } from "../core/latencySummary.ts";
 import { ThermalStore } from "./thermalStore.mts";
 import { EventStore } from "./eventStore.mts";
+import { PostmortemStore } from "./postmortemStore.mts";
+import {
+  buildOutageReport,
+  BEFORE_WINDOW_MS,
+  foldDishCheck,
+  isOutageSourceKey,
+  reportWindowMs,
+  type WatchedSilence,
+} from "../core/postmortem.ts";
+import { THERMAL_ALERT_KEYS } from "../core/alertDefinitions.ts";
 import { ClientStore, type ClientReading } from "./clientStore.mts";
+import { RouterBackoff } from "./routerBackoff.mts";
 import { ClientWindow } from "./clientWindow.mts";
 import { resolveRows, foldMinuteCollisions } from "../core/clientHistory.ts";
 import { ClientTotalsStore } from "./clientTotals.mts";
 import { MeterStore } from "./meterStore.mts";
 import { DeviceGroupStore } from "./groupStore.mts";
-import { CollectorBusyError } from "./collectorLock.mts";
+import { CollectorBusyError, lockDataDir } from "./collectorLock.mts";
 import { isLocalOrigin } from "./localOrigin.mts";
 import {
   announcementSubject,
@@ -86,12 +90,27 @@ import { parseScheduleParam } from "../core/schedule.ts";
 import { CONNECT_ACCOUNT_ADVICE, dataLimitAlertSpec } from "../core/dataMeterAlert.ts";
 import { ThroughputTracker } from "../core/throughputTracker.ts";
 import { usageKey } from "../core/clientUsage.ts";
-import { AlertStore } from "./alertStore.mts";
+import { AlertStore, type AlertEpisode } from "./alertStore.mts";
 import { AlertEngine, type AlertObservation, type AlertTransition } from "../core/alertEngine.ts";
 import { ObstructionStore, packCells } from "./obstructionStore.mts";
 
-const DISH_URL =
-  process.env.DISH_URL ?? "http://192.168.100.1:9201/SpaceX.API.Device.Device/Handle";
+/**
+ * Resolved per call for the same reason as the router's address below. DISH_URL
+ * pins it outright, for the probe scripts and a recording.
+ */
+const DISH_URL_OVERRIDE = process.env.DISH_URL ?? null;
+
+let readConfiguredDishAddress: () => string | null = process.env.HISTORIAN_EMBED
+  ? () => null
+  : readDevDishAddress;
+
+export function setDishAddressReader(reader: () => string | null): void {
+  readConfiguredDishAddress = reader;
+}
+
+function dishUrl(): string {
+  return DISH_URL_OVERRIDE ?? dishHandleUrlFrom(readConfiguredDishAddress());
+}
 
 /**
  * Where the router is, when 192.168.1.1 is wrong for this kit. A host with a
@@ -117,6 +136,8 @@ const PROTOSET_PATH = process.env.HISTORIAN_PROTOSET ?? resolve("public/dish.pro
 const DATA_FILE = join(DATA_DIR, "energy.ndjson");
 const LATENCY_FILE = join(DATA_DIR, "latency.ndjson");
 const SAMPLES_SNAPSHOT_FILE = join(DATA_DIR, "samples.json");
+/** Touched every minute, so its age says how long the recorder has been off. */
+const HEARTBEAT_FILE = join(DATA_DIR, "last-alive");
 const THERMAL_FILE = join(DATA_DIR, "thermal.ndjson");
 const EVENTS_FILE = join(DATA_DIR, "events.ndjson");
 const CLIENTS_FILE = join(DATA_DIR, "clients.ndjson");
@@ -125,8 +146,31 @@ const CLIENT_TOTALS_FILE = join(DATA_DIR, "client-totals.json");
 const METERS_FILE = join(DATA_DIR, "meters.json");
 const DEVICE_GROUPS_FILE = join(DATA_DIR, "device-groups.json");
 const ALERTS_FILE = join(DATA_DIR, "alerts.ndjson");
+const POSTMORTEM_FILE = join(DATA_DIR, "postmortems.ndjson");
 const OBSTRUCTION_FILE = join(DATA_DIR, "obstruction.ndjson");
-const LOCK_FILE = join(DATA_DIR, "historian.lock");
+// One collector owns a data dir: two writing the same files duplicate appended
+// rows and clobber each other's snapshots. Claimed before any store below opens
+// its file, so a refused start never touches the data.
+//
+// globalThis, not module scope: Vite's SSR restart can re-evaluate this module
+// within one process, and the claim must survive that.
+const CLAIM_SENTINEL = Symbol.for("dishylink.historian.dataDirClaim");
+if ((globalThis as Record<symbol, unknown>)[CLAIM_SENTINEL] === DATA_DIR) {
+  refuseToStart(
+    `this process already owns ${DATA_DIR} — refusing to start a second writer in the same process`,
+    true,
+  );
+}
+try {
+  await lockDataDir(DATA_DIR);
+} catch (error) {
+  refuseToStart(
+    `${(error as Error).message} — refusing to start a second writer`,
+    error instanceof CollectorBusyError,
+  );
+}
+(globalThis as Record<symbol, unknown>)[CLAIM_SENTINEL] = DATA_DIR;
+
 const PORT = Number(process.env.HISTORIAN_PORT ?? 8088);
 const POLL_MS = 5_000;
 /**
@@ -167,15 +211,20 @@ const ROUTER_PATH = "/SpaceX.API.Device.Device/Handle";
  *  process at a stand-in, and for the probe scripts under scripts/. */
 const ROUTER_URL_OVERRIDE = process.env.ROUTER_URL ?? null;
 
+/** What the dish last said about its router; null while the dish is not answering. */
+let latestRouterPresence: RouterPresence | null = null;
+
+/** Whether the dish lists a router that should answer on the LAN. Exported for the
+ *  host that forwards the window's own router calls. */
+export function isRouterListedByDish(): boolean {
+  return latestRouterPresence === "present";
+}
+
 const routerOrigins = createRouterOrigins(
-  () => [
-    ...(identityFromEnv()?.ipAddresses ?? []),
-    ...Object.values(networkInterfaces())
-      .flat()
-      .filter((entry) => entry && entry.family === "IPv6" && !entry.internal)
-      .map((entry) => entry!.address),
-  ],
+  () => [...routerSearchAddressesFromEnv(), ...ownAddresses()],
   () => readConfiguredRouterAddress(),
+  dialRouter,
+  isRouterListedByDish,
 );
 
 /**
@@ -184,9 +233,15 @@ const routerOrigins = createRouterOrigins(
  * firmware answers with Unimplemented — so these booleans are the whole signal,
  * and they only exist while they are set. Nobody records them but us.
  */
-const THERMAL_ALERT_KEYS = ["thermalThrottle", "thermalShutdown", "powerSupplyThermalThrottle"];
 const SAMPLE_WINDOW_MS = 6 * 3_600_000;
 const SNAPSHOT_EVERY_MS = 60_000;
+/**
+ * How often the full-resolution chart windows are saved. Each save rewrites the
+ * whole window — megabytes of which only the newest seconds are new — so once a
+ * minute came to several gigabytes a day. Under the 15 minutes of history the dish
+ * keeps itself, so after a crash its next reply fills the hole in the dish's charts.
+ */
+const CHART_SNAPSHOT_EVERY_MS = 10 * 60_000;
 /** A debugging aid, not a store — nothing should ever need more than the most
  *  recent megabyte of it. */
 const LOG_MAX_BYTES = 1_048_576;
@@ -264,37 +319,45 @@ async function deviceCall(
   >;
 }
 
+const routerBackoff = new RouterBackoff();
+
 /**
- * A device call to the router, tried against each address it may be reachable at.
+ * A device call to the router, at whichever of its addresses is listening.
  *
- * `timeoutMs` bounds the whole thing, not each attempt. That is the point: this
- * process derives outages from how long a call took to fail, so a fallback that
- * doubled the time a dead router takes to report dead would write down outages
- * twice as long as they were. Spending one budget across the attempts keeps the
- * recording identical to what a single call produced.
- *
- * It also decides, correctly, when the fallback is worth trying at all. An
- * address taken by another router refuses instantly, leaving nearly the whole
- * budget for the IPv6 attempt that will succeed. A genuinely absent router
- * consumes the budget going silent, and no second address would have answered
- * anyway.
+ * `timeoutMs` bounds the whole thing, finding the address included. That is the
+ * point: this process derives outages from how long a call took to fail, so a
+ * search that added to the time a dead router takes to report dead would write
+ * down outages longer than they were.
  */
 async function routerCall(
   fieldNumber: number,
   timeoutMs = REQUEST_TIMEOUT_MS,
 ): Promise<Record<string, unknown>> {
+  if (!routerBackoff.mayAsk(Date.now(), latestRouterPresence))
+    throw new Error("router silent, not asked again yet");
+  try {
+    const reply = await askRouter(fieldNumber, timeoutMs);
+    routerBackoff.answered();
+    return reply;
+  } catch (error) {
+    // A gRPC error is still the router talking, not silence.
+    if (routerFailureKind(error) === "answered") routerBackoff.answered();
+    else routerBackoff.missed(Date.now());
+    throw error;
+  }
+}
+
+async function askRouter(fieldNumber: number, timeoutMs: number): Promise<Record<string, unknown>> {
   if (ROUTER_URL_OVERRIDE) return deviceCall(ROUTER_URL_OVERRIDE, fieldNumber, timeoutMs);
-  const deadline = Date.now() + timeoutMs;
-  return routerOrigins.run((origin) => {
-    const remaining = deadline - Date.now();
-    if (remaining <= 0) throw new Error("router call budget spent");
-    return deviceCall(origin + ROUTER_PATH, fieldNumber, remaining);
-  });
+  return routerOrigins.run(
+    (origin, attemptMs) => deviceCall(origin + ROUTER_PATH, fieldNumber, attemptMs),
+    timeoutMs,
+  );
 }
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 async function getHistory(): Promise<any> {
-  const json = (await deviceCall(DISH_URL, GET_HISTORY_FIELD)) as { dishGetHistory?: unknown };
+  const json = (await deviceCall(dishUrl(), GET_HISTORY_FIELD)) as { dishGetHistory?: unknown };
   return json.dishGetHistory ?? {};
 }
 
@@ -317,7 +380,7 @@ async function getStatusAlerts(): Promise<{
   ethSpeedMbps?: number;
   routerPresence: RouterPresence;
 }> {
-  const json = (await deviceCall(DISH_URL, GET_STATUS_FIELD)) as {
+  const json = (await deviceCall(dishUrl(), GET_STATUS_FIELD)) as {
     dishGetStatus?: DishStatusJson;
   };
   const status = json.dishGetStatus ?? null;
@@ -865,6 +928,7 @@ async function getClientReadings(): Promise<ClientReading[]> {
         totalsLiveKeys,
         client.captiveClientId,
         isHost ? takePendingSelfTraffic() : undefined,
+        client.ipAddress,
       );
     }
 
@@ -920,6 +984,7 @@ const obstructionStore = new ObstructionStore(OBSTRUCTION_FILE);
 const clientStore = new ClientStore(CLIENTS_FILE);
 const clientWindow = new ClientWindow(CLIENT_SAMPLES_FILE);
 const alertStore = new AlertStore(ALERTS_FILE);
+const postmortemStore = new PostmortemStore(POSTMORTEM_FILE);
 
 /**
  * Decides what changed; this file only writes it down and passes it on. Seeded
@@ -990,7 +1055,7 @@ let liveThroughputTimer: ReturnType<typeof setInterval> | null = null;
 async function pollLiveThroughput(): Promise<void> {
   let status: { downlinkThroughputBps?: number; uplinkThroughputBps?: number } | undefined;
   try {
-    const json = (await deviceCall(DISH_URL, GET_STATUS_FIELD)) as {
+    const json = (await deviceCall(dishUrl(), GET_STATUS_FIELD)) as {
       dishGetStatus?: { downlinkThroughputBps?: number; uplinkThroughputBps?: number };
     };
     status = json.dishGetStatus;
@@ -1021,13 +1086,20 @@ export function setLiveThroughputEnabled(enabled: boolean): void {
 }
 
 /** Persist a cycle's transitions, then hand them to whoever is listening. */
-function recordAlertTransitions(transitions: AlertTransition[]): void {
+export function recordAlertTransitions(transitions: AlertTransition[]): void {
   if (transitions.length === 0) return;
   for (const transition of transitions) {
     const { source, key, atMs, kind, spec } = transition;
+    // `close` hands back the episode it closed: an outage can start before the
+    // alert log's 48 h window, and `all()` only serves that window.
+    let closedEpisode: AlertEpisode | null = null;
     if (kind === "fired")
-      alertStore.open(source, key, atMs, { label: spec.firing, severity: spec.severity });
-    else alertStore.close(source, key, atMs);
+      alertStore.open(source, key, atMs, {
+        label: spec.firing,
+        labelVars: spec.vars,
+        severity: spec.severity,
+      });
+    else closedEpisode = alertStore.close(source, key, atMs);
     // The service's diary. It runs unattended under launchd with no window and
     // no operator, so "did it see the outage?" is answerable only from what it
     // wrote down. Every transition is logged, not a chosen few, so an
@@ -1040,6 +1112,33 @@ function recordAlertTransitions(transitions: AlertTransition[]): void {
     if (source === "dish" && THERMAL_ALERT_KEYS.includes(key)) {
       if (kind === "fired") thermalStore.open(key, atMs);
       else thermalStore.close(key, atMs);
+    }
+    // The 1 s samples that answer "the five minutes before the drop" age out
+    // within hours, so the report is written the moment the outage ends.
+    if (closedEpisode && source === "system" && isOutageSourceKey(key)) {
+      const beforeStartSec = Math.floor((closedEpisode.startMs - BEFORE_WINDOW_MS) / 60_000) * 60;
+      const beforeEndSec = Math.floor(closedEpisode.startMs / 60_000) * 60;
+      const added = postmortemStore.add(
+        buildOutageReport({
+          source: key,
+          startMs: closedEpisode.startMs,
+          endMs: atMs,
+          generatedAtMs: Date.now(),
+          dishEvents: eventStore.all(),
+          samples: latestSamples,
+          minuteBuckets: store.readRange(beforeStartSec, beforeEndSec),
+          watchedMs: silenceWatchedAtReplyMs,
+          dishAlerts: alertStore
+            .all()
+            .filter((episode) => episode.source === "dish")
+            .map((episode) => ({
+              alertKey: episode.key,
+              startMs: episode.startMs,
+              endMs: episode.endMs,
+            })),
+        }),
+      );
+      if (added) console.log(`[historian] outage report written for ${key}`);
     }
   }
   for (const listener of alertListeners) listener(transitions);
@@ -1076,20 +1175,34 @@ function loadSampleSnapshot(): void {
 }
 
 /**
- * History can only hold what this process witnessed. The sample snapshot is
- * rewritten every minute while running, so its mtime is a heartbeat: a boot
- * that finds it stale means the recorder was off in between. Record the gap
- * itself as an episode, so absence in the History tab reads "not recorded"
- * rather than implying "nothing happened".
+ * History can only hold what this process witnessed. The heartbeat file is
+ * touched every minute while running: a boot that finds it stale means the
+ * recorder was off in between. Record the gap itself as an episode, so absence
+ * in the History tab reads "not recorded" rather than implying "nothing
+ * happened".
+ *
+ * The sample snapshot counts too: it was the heartbeat before this file existed,
+ * so the first boot after an update has only that to go by.
  */
 function recordRecorderGap(): void {
-  if (!existsSync(SAMPLES_SNAPSHOT_FILE)) return;
-  const lastAliveMs = statSync(SAMPLES_SNAPSHOT_FILE).mtimeMs;
+  const written = [HEARTBEAT_FILE, SAMPLES_SNAPSHOT_FILE].filter((file) => existsSync(file));
+  if (written.length === 0) return;
+  const lastAliveMs = Math.max(...written.map((file) => statSync(file).mtimeMs));
   const nowMs = Date.now();
   // Under three minutes is a restart, not an outage worth a history row.
   if (nowMs - lastAliveMs < 3 * 60_000) return;
   alertStore.open("system", "recorderOff", lastAliveMs);
   alertStore.close("system", "recorderOff", nowMs);
+}
+
+function touchHeartbeat(): void {
+  // Nothing recorded yet means there is no history for a gap to interrupt.
+  if (latestSamples.length === 0) return;
+  try {
+    writeFileSync(HEARTBEAT_FILE, "");
+  } catch (error) {
+    console.warn(`[historian] heartbeat write failed: ${(error as Error).message}`);
+  }
 }
 
 /** Round for the snapshot/API payload — chart precision, not lab precision. */
@@ -1165,7 +1278,7 @@ async function pollObstruction(): Promise<void> {
   if (!obstructionStore.isDue(now)) return;
   try {
     const json = (await deviceCall(
-      DISH_URL,
+      dishUrl(),
       GET_OBSTRUCTION_MAP_FIELD,
       OBSTRUCTION_TIMEOUT_MS,
     )) as {
@@ -1190,6 +1303,13 @@ async function pollObstruction(): Promise<void> {
   }
 }
 
+/** A failing cycle runs three request timeouts while ticks are skipped, so its
+ *  checks land about 15 s apart; anything far past that is this machine asleep. */
+const DISH_CHECK_MAX_GAP_MS = 30_000;
+let dishSilence: WatchedSilence | null = null;
+/** How much of the silence this cycle's reply ended was watched. */
+let silenceWatchedAtReplyMs: number | null = null;
+
 /**
  * Every episode boundary below is stamped after its call returns, never from a
  * clock read at the top of the cycle. A timestamp taken before an await does not
@@ -1198,22 +1318,34 @@ async function pollObstruction(): Promise<void> {
  * on disk carried that error: overlapping duplicates, and one that closed five
  * seconds before it opened.
  */
-async function pollAlerts(): Promise<void> {
+async function pollAlerts(): Promise<{ routerAnswered: boolean }> {
   const observation: AlertObservation = {};
   try {
     const dishStatus = await getStatusAlerts();
+    latestRouterPresence = dishStatus.routerPresence;
     observation.dish = {
       alerts: dishStatus.alerts,
       ethSpeedMbps: dishStatus.ethSpeedMbps,
       routerPresence: dishStatus.routerPresence,
       atMs: Date.now(),
     };
+    const folded = foldDishCheck(dishSilence, true, observation.dish.atMs, DISH_CHECK_MAX_GAP_MS);
+    dishSilence = folded.silence;
+    silenceWatchedAtReplyMs = folded.endedWatchedMs;
   } catch {
     // No reply. A null alert set is the engine's "asked and got nothing", which
     // holds the dish's own episodes open — an unreachable dish means no reading,
     // not a cleared alert — and raises the unreachability itself, so it survives
     // in history instead of only being a console warning.
+    silenceWatchedAtReplyMs = null;
     observation.dish = { alerts: null, atMs: Date.now() };
+    latestRouterPresence = null;
+    dishSilence = foldDishCheck(
+      dishSilence,
+      false,
+      observation.dish.atMs,
+      DISH_CHECK_MAX_GAP_MS,
+    ).silence;
   }
   try {
     // One status reply, two consumers: the alert set, and the ping the sample
@@ -1238,6 +1370,7 @@ async function pollAlerts(): Promise<void> {
     atMs: Date.now(),
   };
   recordAlertTransitions(alertEngine.update(observation));
+  return { routerAnswered: observation.router.alerts !== null };
 }
 
 /**
@@ -1288,6 +1421,10 @@ async function radioTempSnapshot(): Promise<{ readings: RadioStatReading[]; atMs
  */
 /** Newest rates from the fast poll, waiting to be recorded. */
 let latestClientReadings: ClientReading[] = [];
+let latestClientReadingsAtMs = 0;
+/** Past one slow poll, a reading no longer describes now, and recording it would
+ *  invent traffic for as long as the router stays silent. */
+const CLIENT_READINGS_MAX_AGE_MS = REQUEST_TIMEOUT_MS + CLIENTS_RECORD_MS;
 // A router that stops answering must not stack a request every poll until the
 // connection budget starves the dish poll — at 200ms this is the poll where
 // overlap would bite first. The guard is `nonOverlapping` at the scheduler,
@@ -1295,7 +1432,10 @@ let latestClientReadings: ClientReading[] = [];
 async function pollClients(): Promise<void> {
   try {
     const readings = await getClientReadings();
-    if (readings.length > 0) latestClientReadings = readings;
+    if (readings.length > 0) {
+      latestClientReadings = readings;
+      latestClientReadingsAtMs = Date.now();
+    }
   } catch {
     // router unreachable (or bypass mode) — keep what we have
   }
@@ -1392,8 +1532,11 @@ function settleDeviceBlocks(): void {
 function recordClients(): void {
   if (latestClientReadings.length === 0) return;
   const now = Date.now();
-  clientWindow.ingest(latestClientReadings, now);
-  clientStore.ingest(latestClientReadings, now);
+  // Ingested even when empty: that is what writes out the last minute recorded.
+  const readings =
+    now - latestClientReadingsAtMs <= CLIENT_READINGS_MAX_AGE_MS ? latestClientReadings : [];
+  clientWindow.ingest(readings, now);
+  clientStore.ingest(readings, now);
 }
 
 /**
@@ -1458,7 +1601,7 @@ function nonOverlapping(run: () => Promise<void>): () => Promise<void> {
 }
 
 async function poll(): Promise<void> {
-  await pollAlerts();
+  const { routerAnswered } = await pollAlerts();
 
   let history: Awaited<ReturnType<typeof getHistory>>;
   try {
@@ -1475,13 +1618,17 @@ async function poll(): Promise<void> {
 
   // The router keeps its own event log (power cycles, band-switching, updates …)
   // in wifi_get_history — same rolling/reset behaviour, so persist it the same way.
-  try {
-    const wifiHistory = await getWifiHistory();
-    const newRouterEvents = eventStore.upsert(decodeWifiHistoryEvents(wifiHistory));
-    if (newRouterEvents > 0)
-      console.log(`[historian] recorded ${newRouterEvents} event(s) from the router log`);
-  } catch (error) {
-    console.warn(`[historian] router history unreachable: ${(error as Error).message}`);
+  // Not asked when it has just failed to answer its status: waiting out a second
+  // deadline would hold back the next dish poll for a log that can be read later.
+  if (routerAnswered) {
+    try {
+      const wifiHistory = await getWifiHistory();
+      const newRouterEvents = eventStore.upsert(decodeWifiHistoryEvents(wifiHistory));
+      if (newRouterEvents > 0)
+        console.log(`[historian] recorded ${newRouterEvents} event(s) from the router log`);
+    } catch (error) {
+      console.warn(`[historian] router history unreachable: ${(error as Error).message}`);
+    }
   }
 
   // Stamped onto the samples this poll appends, from the status pollAlerts read
@@ -1868,6 +2015,18 @@ export function handleRequest(request: IncomingMessage, response: ServerResponse
     response.end(JSON.stringify({ events: eventStore.all() }));
     return;
   }
+  // Auto-generated post-mortems for ended outages. Each report is the shareable
+  // artifact itself: self-contained, frozen at generation, newest first.
+  if (url.pathname === "/api/outages/reports") {
+    response.setHeader("Content-Type", "application/json");
+    response.end(
+      JSON.stringify({
+        reports: postmortemStore.all(reportWindowMs(url.searchParams.get("days"))),
+        historySinceMs: postmortemStore.historySinceMs,
+      }),
+    );
+    return;
+  }
   if (url.pathname === "/api/obstruction/snapshots") {
     response.setHeader("Content-Type", "application/json");
     response.end(JSON.stringify({ snapshots: obstructionStore.list() }));
@@ -1927,51 +2086,6 @@ export function handleRequest(request: IncomingMessage, response: ServerResponse
   response.end("not found");
 }
 
-// A single collector must own a data dir: two writing the same files duplicate
-// appended rows and clobber each other's snapshots. The lock is keyed to the data
-// dir, not the HTTP port — the embedded host never opens a port, so the port never
-// guarded it. The pidfile is reclaimed when its recorded owner is gone, so a crash
-// (which cannot run the release) does not wedge the next start.
-//
-// globalThis, not module-scope state or a PID compare: Vite's SSR restart can
-// re-evaluate this module within one process, and this must survive that.
-const CLAIM_SENTINEL = Symbol.for("dishylink.historian.dataDirClaim");
-
-function claimDataDir(): void {
-  mkdirSync(DATA_DIR, { recursive: true });
-  if ((globalThis as Record<symbol, unknown>)[CLAIM_SENTINEL] === DATA_DIR) {
-    refuseToStart(
-      `this process already owns ${DATA_DIR} — refusing to start a second writer in the same process`,
-      true,
-    );
-  }
-  for (let attempt = 0; attempt < 5; attempt++) {
-    try {
-      const fd = openSync(LOCK_FILE, "wx");
-      writeSync(fd, String(process.pid));
-      closeSync(fd);
-      (globalThis as Record<symbol, unknown>)[CLAIM_SENTINEL] = DATA_DIR;
-      return;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-      const owner = Number(readFileSync(LOCK_FILE, "utf8").trim());
-      if (owner && owner !== process.pid && processAlive(owner)) {
-        refuseToStart(
-          `another collector (pid ${owner}) already owns ${DATA_DIR} — refusing to start a second writer`,
-          true,
-        );
-      }
-      // The recorded owner is gone; drop its stale lock and race for it again.
-      try {
-        unlinkSync(LOCK_FILE);
-      } catch {
-        // Another starter reclaimed it first; the next attempt finds it held.
-      }
-    }
-  }
-  refuseToStart(`could not claim ${DATA_DIR} — refusing to start`);
-}
-
 /** An embedded recorder shares its host's process, so it raises rather than exits
  *  and leaves the host to decide whether it can carry on without a recorder. */
 function refuseToStart(reason: string, busy = false): never {
@@ -1980,28 +2094,6 @@ function refuseToStart(reason: string, busy = false): never {
     throw busy ? new CollectorBusyError(reason) : new Error(reason);
   process.exit(1);
 }
-
-// Signal 0 probes for the process without delivering anything: ESRCH means it is
-// gone, EPERM means it is alive but owned by another user.
-function processAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "EPERM";
-  }
-}
-
-function releaseDataDir(): void {
-  try {
-    if (Number(readFileSync(LOCK_FILE, "utf8").trim()) === process.pid) unlinkSync(LOCK_FILE);
-  } catch {
-    // Nothing to release, or the lock is no longer ours to remove.
-  }
-}
-
-claimDataDir();
-process.on("exit", releaseDataDir);
 
 // The dev process serves the collector over loopback HTTP. An embedded host (the
 // Electron app) sets HISTORIAN_EMBED and calls handleRequest directly instead, so
@@ -2017,7 +2109,7 @@ if (process.env.HISTORIAN_EMBED !== "1") {
     }
     handleRequest(request, response);
   }).listen(PORT, "127.0.0.1", () => {
-    console.log(`[historian] API on http://localhost:${PORT}  (dish: ${DISH_URL})`);
+    console.log(`[historian] API on http://localhost:${PORT}  (dish: ${dishUrl()})`);
     console.log(`[historian] persisting to ${DATA_FILE}`);
   });
 }
@@ -2044,7 +2136,8 @@ const pollObstructionCycle = nonOverlapping(pollObstruction);
 export function start(): void {
   void pollCycle();
   setInterval(() => void pollCycle(), POLL_MS);
-  setInterval(writeSampleSnapshot, SNAPSHOT_EVERY_MS);
+  setInterval(touchHeartbeat, SNAPSHOT_EVERY_MS);
+  setInterval(writeSampleSnapshot, CHART_SNAPSHOT_EVERY_MS);
   setInterval(() => {
     rotateLogIfLarge(OUT_LOG_FILE);
     rotateLogIfLarge(ERR_LOG_FILE);
@@ -2059,12 +2152,14 @@ export function start(): void {
   void pollObstructionCycle();
   setInterval(() => void pollObstructionCycle(), 300_000);
   setInterval(recordClients, CLIENTS_RECORD_MS);
-  setInterval(() => clientWindow.snapshot(), SNAPSHOT_EVERY_MS);
+  setInterval(() => clientWindow.snapshot(), CHART_SNAPSHOT_EVERY_MS);
   setInterval(() => clientTotals.snapshot(), SNAPSHOT_EVERY_MS);
   setInterval(() => {
     const folded = store.compact();
     if (folded > 0)
-      console.log(`[historian] folded ${folded} minute(s) from past years into monthly summaries`);
+      console.log(
+        `[historian] folded ${folded} minute(s) older than a year into monthly summaries`,
+      );
     const latencyFolded = latencyStore.compact();
     if (latencyFolded > 0)
       console.log(
@@ -2088,9 +2183,19 @@ export function start(): void {
 // A standalone recorder has no host to wait for. An embedded one calls start()
 // itself, once its pauser and account reader are in place.
 if (process.env.HISTORIAN_EMBED !== "1") start();
-process.on("SIGTERM", () => {
+
+/** Save everything held only in memory. For a host to call as it quits. */
+export function saveBeforeExit(): void {
+  touchHeartbeat();
   writeSampleSnapshot();
   clientWindow.snapshot();
   clientTotals.snapshot();
+}
+
+function saveAndExit(): void {
+  saveBeforeExit();
   process.exit(0);
-});
+}
+process.on("SIGTERM", saveAndExit);
+// Ctrl-C in a terminal. An embedded host handles its own.
+if (process.env.HISTORIAN_EMBED !== "1") process.on("SIGINT", saveAndExit);

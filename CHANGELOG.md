@@ -2,6 +2,126 @@
 
 All notable changes to Dishylink are documented here.
 
+## [1.4.0] - 2026-12-21
+
+### WiFi networks
+
+- Router settings can now manage your WiFi networks, with the same options as
+  the official Starlink app: name, password, Split 2.4 / 5 GHz, hidden
+  network, network mode (Default, Guest or Auto) and subnet. Networks can be
+  added, and any network except the main one can be deleted. After saving,
+  Dishylink counts down the WiFi reload and confirms whether the router shows
+  the change. (#110)
+
+### Uptime
+
+- A new Uptime & SLA panel shows your uptime, outage count, mean time between
+  outages and mean time to recover, with a 12-month calendar of daily
+  connection quality. Uptime is measured from Starlink outages against the
+  time the history recorder was running. (#94)
+- The history recorder now keeps a rolling 12 months of per-minute recording.
+
+### Pausing devices
+
+- "Pause all" pauses every device on the network at once, and lets you choose
+  which devices it covers. (#106)
+- Scheduled pause blocks chosen devices overnight or on the days you pick, and
+  shows up as a rule you can edit or delete in Rules. (#106)
+- Neither ever pauses the computer Dishylink is running on.
+- Deleting a rule always asks first.
+
+### Finding the dish and router
+
+- The dish's address can be changed in Settings, for a Starlink Mini wired in
+  behind another router. Both address settings have a Reset button.
+- When the Starlink app moves the router off 192.168.1.1, Dishylink finds it
+  on Starlink's other subnets without being told the new address. (#120)
+- In Docker, `HOST_LAN_IP` can carry a prefix length so a moved router is
+  found too. (#120)
+
+### Faster and lighter
+
+- The desktop app uses much less CPU and memory while idle. (#114)
+- When the router stops answering, Dishylink asks it less often instead of
+  queueing requests, and returns to the normal rate as soon as it answers.
+  Requests to the dish and router give up after 10 seconds. (#114, #116, #125)
+
+### Fixed
+
+- The Windows ARM64 installer no longer leaves out Dishylink.exe and its
+  files. (#87)
+- A billing cycle with no data used shows "No data used this billing cycle"
+  instead of a blank chart.
+
+## [1.3.1] - 2026-11-02
+
+### Fixed
+
+- Dishylink no longer slows down on busy networks. The events list only draws
+  what's on screen and stops redrawing every second, so a log with hundreds of
+  WiFi band switches costs nothing while it sits there.
+- Staying signed in to Starlink works again. Starlink now sends its sign-in
+  token in pieces; Dishylink kept only one of them and was signed out on the
+  next launch. It now keeps every piece and saves each renewal.
+
+### Alignment
+
+- The Tilt dial marks the dish's ideal tilt with a dashed line, which the tilt
+  recommendation counts towards. (#86)
+
+### Also changed
+
+- The browser extension is now listed as "Dishylink: Starlink Desktop App
+  (Unofficial)".
+- The update notice in the Support menu opens dishylink.com, where you pick the
+  right download for your computer.
+- The README explains how to open the Mac app the first time, since it isn't
+  signed with an Apple Developer ID yet.
+
+## [1.3.0] - 2026-10-23
+
+### Languages
+
+- Dishylink now comes in English, Spanish, French, German and Portuguese.
+  Choose one in Settings › App; it reaches notifications and the menu bar too.
+  (#72)
+
+### Outage post-mortem reports
+
+- When an outage ends, the history recorder writes up the five minutes before
+  it: latency, throughput, snow melt, the dish's own cause, and any heat
+  touching the outage. Open it by clicking the outage in the event log, and
+  copy it as text or JSON to share. Reports are kept for 30 days. (#28)
+
+### Time format
+
+- Settings › App has a time format choice: Automatic, 12-hour or 24-hour.
+  Automatic follows your language. The choice applies to every time in the
+  app. (#84)
+
+### Event log
+
+- Hovering an event's time shows its date. (#36)
+- A band switch shows the device and the bands it left and joined. Clicking
+  the device opens it in the network panel. (#80)
+- Each event's dot carries the same Outage, Degraded or Info rating as its
+  details, and rows line up whatever the width of each time. A ping, downlink
+  or unknown interruption shorter than eight seconds is rated Degraded. (#82)
+
+### Also added
+
+- After an update, Dishylink shows what's new once in a release note.
+
+### Fixed
+
+- Dish factory reset in Settings › Starlink works again. It was answered with
+  "Unimplemented" by the dish. (#83)
+- Erratic chart movement is now stable: charts no longer redraw their older
+  points every second. (#69)
+- A router address saved in Settings reaches the router diagnosis without a
+  reload. (#79)
+- The latency caption stays on one line at narrower widths. (#53)
+
 ## [1.2.0] - 2026-09-18
 
 ### Device usage

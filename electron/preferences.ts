@@ -14,6 +14,7 @@ import { app } from "electron";
 import { join } from "node:path";
 import { readFileSync, writeFileSync } from "node:fs";
 import { normalizeIpAddress } from "../core/ipAddress";
+import { isSupportedLocale, type SupportedLocale } from "../core/i18n/locale";
 
 export interface WindowBounds {
   x: number;
@@ -62,7 +63,7 @@ export interface Preferences {
    * Where to reach the router. null means 192.168.1.1, which is right for almost
    * every kit; a value is for the setups it cannot serve — a router whose subnet
    * was moved in the official app, or a kit in bypass mode behind a third-party
-   * router. The dish has no equivalent: its 192.168.100.1 is fixed in firmware.
+   * router.
    *
    * Owned by main for the same reason `notifications` is: the recorder in this
    * process dials the router with no window open.
@@ -70,11 +71,25 @@ export interface Preferences {
   routerAddress: string | null;
 
   /**
+   * Where to reach the dish. null means 192.168.100.1; a value is for a dish
+   * behind another router that forwards its port. Owned by main for the same
+   * reason as `routerAddress`.
+   */
+  dishAddress: string | null;
+
+  /**
    * The router's clientId for this machine, or null until the window has seen
    * itself on the roster. What the self-pause refusal matches on when the write
    * is made from off the router's network, where an address match means nothing.
    */
   selfClientId: number | null;
+
+  /**
+   * The interface language the window settled on, so this process words its
+   * tray menu and notifications the same way with no window open. null until a
+   * window has reported one; the OS locale stands in until then.
+   */
+  locale: SupportedLocale | null;
 }
 
 const DEFAULTS: Preferences = {
@@ -84,7 +99,9 @@ const DEFAULTS: Preferences = {
   trayIconStyle: "original",
   windowBounds: null,
   routerAddress: null,
+  dishAddress: null,
   selfClientId: null,
+  locale: null,
 };
 
 /** A clientId is a uint32 the router issued, so anything else on disk is not one. */
@@ -138,7 +155,9 @@ export function preferences(): Preferences {
           : "original",
       windowBounds: isWindowBounds(parsed.windowBounds) ? parsed.windowBounds : null,
       routerAddress: storedAddress(parsed.routerAddress),
+      dishAddress: storedAddress(parsed.dishAddress),
       selfClientId: storedClientId(parsed.selfClientId),
+      locale: isSupportedLocale(parsed.locale) ? parsed.locale : null,
     };
   } catch {
     // No file yet, or unreadable. Either way the defaults are the answer.

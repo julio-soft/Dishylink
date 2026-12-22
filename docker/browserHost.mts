@@ -17,11 +17,16 @@ import {
   writeFileSync,
 } from "node:fs";
 import { extname, join, resolve, sep } from "node:path";
-import { networkInterfaces } from "node:os";
+import { dialRouter } from "../core/routerDial.ts";
 import { createRouterOrigins } from "../core/routerEndpoint.ts";
-import { DISH_LAN_HANDLE_URL, ROUTER_LAN_ADDRESS } from "../core/dishClient.ts";
+import { DISH_LAN_ADDRESS, ROUTER_LAN_ADDRESS } from "../core/dishClient.ts";
+import { dishOriginFrom } from "../core/dishEndpoint.ts";
 import { normalizeIpAddress } from "../core/ipAddress.ts";
-import { identityFromEnv } from "../core/hostNetworkIdentity.ts";
+import {
+  identityFromEnv,
+  ownAddresses,
+  routerSearchAddressesFromEnv,
+} from "../core/hostNetworkIdentity.ts";
 import type { RouterClientUpdate } from "../core/routerClientUpdate.ts";
 import { CollectorBusyError } from "../collector/collectorLock.mts";
 import { isLocalOrigin } from "../collector/localOrigin.mts";
@@ -38,7 +43,8 @@ process.env.HISTORIAN_PROTOSET ??= resolve("public/dish.protoset");
 
 const PORT = Number(process.env.BROWSER_HOST_PORT ?? 8080);
 const DIST = resolve(process.env.BROWSER_DIST ?? "dist");
-const DISH_ORIGIN = originOf(process.env.DISH_URL ?? DISH_LAN_HANDLE_URL);
+/** For pointing the image at a stand-in. */
+const DISH_URL_OVERRIDE = process.env.DISH_URL ?? null;
 const ROUTER_URL_OVERRIDE = process.env.ROUTER_URL ?? null;
 const CELESTRAK_ORIGIN = "https://celestrak.org";
 const SPEEDTEST_ORIGIN = "https://speed.cloudflare.com";
@@ -179,14 +185,10 @@ function serveStatic(urlPath: string, response: ServerResponse): void {
 }
 
 const routerOrigins = createRouterOrigins(
-  () => [
-    ...(identityFromEnv()?.ipAddresses ?? []),
-    ...Object.values(networkInterfaces())
-      .flat()
-      .filter((entry) => entry && entry.family === "IPv6" && !entry.internal)
-      .map((entry) => entry!.address),
-  ],
+  () => [...routerSearchAddressesFromEnv(), ...ownAddresses()],
   () => readRouterAddress(),
+  dialRouter,
+  () => isRouterListedByDish(),
 );
 
 const cookieFile = resolve(
@@ -196,14 +198,6 @@ const { readCookie } = cookieStore(cookieFile);
 
 const DATA_DIR = process.env.HISTORIAN_DATA_DIR ?? resolve("collector/data");
 const SELF_DEVICE_FILE = join(DATA_DIR, "self-device.json");
-
-// Pids do not carry across PID namespaces, so a lock left by a previous
-// container names a stranger's process in this one.
-try {
-  rmSync(join(DATA_DIR, "historian.lock"));
-} catch {
-  /* no previous run */
-}
 
 function readSelfDevice(): number | null {
   try {
@@ -222,6 +216,7 @@ function readSelfDevice(): number | null {
 }
 
 const ROUTER_ADDRESS_FILE = join(DATA_DIR, "router-address");
+const DISH_ADDRESS_FILE = join(DATA_DIR, "dish-address");
 
 function readRouterAddress(): string | null {
   try {
@@ -229,6 +224,18 @@ function readRouterAddress(): string | null {
   } catch {
     return null;
   }
+}
+
+function readDishAddress(): string | null {
+  try {
+    return normalizeIpAddress(readFileSync(DISH_ADDRESS_FILE, "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+function dishOrigin(): string {
+  return DISH_URL_OVERRIDE ? originOf(DISH_URL_OVERRIDE) : dishOriginFrom(readDishAddress());
 }
 
 function writeSelfDevice(clientId: number | null): void {
@@ -250,6 +257,7 @@ const cloudHandler = createFileCloudHandler({
   }),
   protosetPath: process.env.HISTORIAN_PROTOSET,
   cookieFile,
+  dishHandleUrl: () => `${dishOrigin()}/SpaceX.API.Device.Device/Handle`,
 });
 
 // Pausing the device this dashboard runs on cuts off the connection needed to
@@ -284,10 +292,13 @@ let handleRequest: ((request: IncomingMessage, response: ServerResponse) => void
 /** Dish and router traffic this process forwarded for the dashboard. A no-op
  *  until the recorder starts, since there is nothing to charge it to. */
 let chargeLanBytes: (bytes: { receivedBytes: number; sentBytes: number }) => void = () => {};
+let isRouterListedByDish: () => boolean = () => false;
 try {
   const historian = await import("../collector/historian.mts");
   chargeLanBytes = historian.recordSelfTraffic;
+  isRouterListedByDish = historian.isRouterListedByDish;
   historian.setRouterAddressReader(() => readRouterAddress());
+  historian.setDishAddressReader(() => readDishAddress());
   historian.setAccountSessionReader(() => readCookie() !== null);
   historian.setDevicePauser(async (clientId, paused) => {
     const { status, body } = await guardedCloudHandler.updateClient({
@@ -386,6 +397,38 @@ export async function handleBrowserRequest(
         writeFileSync(ROUTER_ADDRESS_FILE, normalized, "utf8");
         return answer();
       }
+      case "dish-address": {
+        if (writeRefused(request, response)) return;
+        const answer = () =>
+          sendJson(response, 200, {
+            dish: readDishAddress(),
+            dishDefault: DISH_LAN_ADDRESS,
+          });
+        if (request.method === "GET") return answer();
+        if (request.method !== "POST") {
+          response.statusCode = 405;
+          response.end();
+          return;
+        }
+        const { address } = JSON.parse((await readBody(request)).toString() || "{}") as {
+          address?: string | null;
+        };
+        if (address === null || address === undefined || address === "") {
+          try {
+            rmSync(DISH_ADDRESS_FILE);
+          } catch {
+            /* already the default */
+          }
+          return answer();
+        }
+        const normalized = normalizeIpAddress(address);
+        if (!normalized) {
+          sendJson(response, 400, { error: "invalid" });
+          return;
+        }
+        writeFileSync(DISH_ADDRESS_FILE, normalized, "utf8");
+        return answer();
+      }
       case "whoami": {
         const injected = identityFromEnv();
         sendJson(response, 200, {
@@ -399,7 +442,7 @@ export async function handleBrowserRequest(
         return;
       case "dish":
         await proxyTo(
-          DISH_ORIGIN + route.path,
+          dishOrigin() + route.path,
           request,
           response,
           await readBody(request),
@@ -415,16 +458,18 @@ export async function handleBrowserRequest(
           await proxyTo(origin + path, request, response, body, 10_000, chargeLanBytes);
           return;
         }
-        const upstream = await routerOrigins.run((origin) =>
-          fetch(origin + path, {
-            method: request.method,
-            headers: forwardableHeaders(request),
-            body:
-              request.method === "GET" || request.method === "HEAD"
-                ? undefined
-                : (body as BodyInit),
-            signal: AbortSignal.timeout(10_000),
-          }),
+        const upstream = await routerOrigins.run(
+          (origin, timeoutMs) =>
+            fetch(origin + path, {
+              method: request.method,
+              headers: forwardableHeaders(request),
+              body:
+                request.method === "GET" || request.method === "HEAD"
+                  ? undefined
+                  : (body as BodyInit),
+              signal: AbortSignal.timeout(timeoutMs),
+            }),
+          10_000,
         );
         upstream.headers.forEach((value, name) => {
           if (!SKIP_RESPONSE_HEADERS.has(name)) response.setHeader(name, value);
@@ -469,7 +514,7 @@ export async function handleBrowserRequest(
 createServer((request, response) => {
   void handleBrowserRequest(request, response);
 }).listen(PORT, "0.0.0.0", () => {
-  console.log(`[browser-host] http://0.0.0.0:${PORT}  (dish: ${DISH_ORIGIN})`);
+  console.log(`[browser-host] http://0.0.0.0:${PORT}  (dish: ${dishOrigin()})`);
   console.log(`[browser-host] UI from ${DIST}`);
   if (handleRequest)
     console.log(

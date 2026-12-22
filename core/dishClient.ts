@@ -54,7 +54,9 @@ export const ROUTER_LAN_HANDLE_URL = `http://${ROUTER_LAN_ADDRESS}:9001/SpaceX.A
  *  (the dev server's own process, preparing a cloud write) has no such origin
  *  and needs this absolute one instead. */
 export const DISH_LAN_ADDRESS = "192.168.100.1";
-export const DISH_LAN_HANDLE_URL = `http://${DISH_LAN_ADDRESS}:9201/SpaceX.API.Device.Device/Handle`;
+/** Fixed in firmware, and the same at any address the dish is forwarded to. */
+export const DISH_PORT = 9201;
+export const DISH_LAN_HANDLE_URL = `http://${DISH_LAN_ADDRESS}:${DISH_PORT}/SpaceX.API.Device.Device/Handle`;
 
 // Oneof field numbers inside SpaceX.API.Device.Request (from the dish schema).
 const REQUEST_FIELD = {
@@ -72,6 +74,7 @@ const REQUEST_FIELD = {
   dishGetConfig: 2011,
   wifiGetConfig: 3009,
   dishClearObstructionMap: 2017,
+  dishFactoryReset: 2021,
 } as const;
 
 // ---------- response JSON shapes (proto3 JSON mapping; uint64 → string) ----------
@@ -193,6 +196,8 @@ export interface DishEventJson {
   reason?: string;
   startTimestampNs?: string;
   durationNs?: string;
+  /** Only on the router's CLIENT_SWITCHING_BAND events. */
+  clientSwitchingBandMetadata?: { clientId?: number; fromBand?: string; toBand?: string };
 }
 
 export interface DishHistoryJson {
@@ -265,16 +270,32 @@ export interface DishDiagnosticsJson {
   alignmentStats?: DishAlignmentStatsJson;
 }
 
+/** The passphrase always reads back as `•••••`, never the real value. */
+export interface WifiPassphraseAuthJson {
+  password?: string;
+}
+
 export interface WifiBasicServiceSetJson {
   bssid?: string;
   ssid?: string;
   band?: string;
   ifaceName?: string;
+  hidden?: boolean;
+  authOpen?: Record<string, unknown>;
+  authWpa2?: WifiPassphraseAuthJson;
+  authWpa3?: WifiPassphraseAuthJson;
+  authWpa2Wpa3?: WifiPassphraseAuthJson;
 }
 
 export interface WifiLanNetworkJson {
   ipv4?: string;
+  /** `lan` for the router's own network, `lan1`, `lan2`… for each one added. */
   domain?: string;
+  vlan?: number;
+  guest?: boolean;
+  /** The official app's Auto mode: the network is up only while there is internet. */
+  disableWhenOffline?: boolean;
+  clientIsolation?: boolean;
   basicServiceSets?: WifiBasicServiceSetJson[];
 }
 
@@ -435,6 +456,7 @@ export function clientHasCounters(client: WifiClientJson): boolean {
 interface DishResponseJson {
   dishGetStatus?: DishStatusJson;
   dishGetHistory?: DishHistoryJson;
+  wifiGetHistory?: { eventLog?: { events?: unknown[] } };
   getDeviceInfo?: { deviceInfo?: DishDeviceInfoJson };
   getLocation?: DishLocationJson;
   dishGetObstructionMap?: DishObstructionMapJson;
@@ -570,6 +592,12 @@ export class DishClient {
     return (await this.call(REQUEST_FIELD.getHistory, abortSignal)).dishGetHistory ?? {};
   }
 
+  /** The router's event log: the same get_history request, answered by the
+   *  router as wifi_get_history. Meaningful on the ROUTER target. */
+  async getWifiHistory(abortSignal?: AbortSignal): Promise<{ eventLog?: { events?: unknown[] } }> {
+    return (await this.call(REQUEST_FIELD.getHistory, abortSignal)).wifiGetHistory ?? {};
+  }
+
   async getDeviceInfo(abortSignal?: AbortSignal): Promise<DishDeviceInfoJson> {
     return (
       (await this.call(REQUEST_FIELD.getDeviceInfo, abortSignal)).getDeviceInfo?.deviceInfo ?? {}
@@ -615,6 +643,13 @@ export class DishClient {
    *  the official app leaves once bypass is on. FactoryResetRequest is empty. */
   async factoryReset(abortSignal?: AbortSignal): Promise<void> {
     await this.call(REQUEST_FIELD.factoryReset, abortSignal);
+  }
+
+  /** Wipe the dish back to its shipped state. The dish answers the generic
+   *  factory_reset above with Unimplemented; this is its own request. */
+  async dishFactoryReset(abortSignal?: AbortSignal): Promise<void> {
+    // DishFactoryResetRequest { bool app_reset = 1 } — field 1, varint wire type
+    await this.call(REQUEST_FIELD.dishFactoryReset, abortSignal, [0x08, 0x01]);
   }
 
   /** Stow (fold flat) or unstow the dish. Motorized (mast) models only. */

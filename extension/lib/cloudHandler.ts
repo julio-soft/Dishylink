@@ -26,7 +26,6 @@ import { prepareDishConfigUpdate } from "@core/dishConfigUpdate";
 import {
   buildRouterConfigRequest,
   readRouterConfigContext,
-  readCurrentSubnet,
   readRouterWifiConfig,
   type RouterConfigUpdate,
 } from "@core/routerConfigUpdate";
@@ -81,8 +80,6 @@ const cloudHandler = createCloudHandler({
     const context = await readRouterConfigContext(update, client, targetId, callGateway);
     return client.encodeRequest(buildRouterConfigRequest(targetId, update, context));
   },
-  readRouterSubnet: async (targetId, callGateway) =>
-    readCurrentSubnet(await loadRouter(), targetId, callGateway),
   readRouterClients: async (targetId, callGateway) =>
     readRouterClients(await loadRouter(), targetId, callGateway),
   readRouterConfig: async (targetId, callGateway) =>
@@ -173,7 +170,8 @@ export async function handleCloudRequest(request: CloudRequest): Promise<CloudRe
         status: 409,
         body: {
           error: "self_device_unknown",
-          message: "Choose this device under Settings → App before pausing others.",
+          // A catalog key: the dashboard words it in the user's language.
+          message: "errors.selfDeviceUnknown",
         },
       };
     if (update.clientId === selfClientId)
@@ -181,7 +179,7 @@ export async function handleCloudRequest(request: CloudRequest): Promise<CloudRe
         status: 409,
         body: {
           error: "self_pause_refused",
-          message: "This is the device you are using, so it cannot be paused from here.",
+          message: "errors.selfPauseRefused",
         },
       };
     return cloudHandler.updateClient(update);

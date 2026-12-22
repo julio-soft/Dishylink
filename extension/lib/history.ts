@@ -12,7 +12,7 @@ import {
   addMinuteBucket,
   addMonthBucket,
   foldMinutesToMonths,
-  startOfYearSec,
+  minuteRetentionStartSec,
   type MinuteBucket,
   type MonthBucket,
 } from "@core/energyBuckets";
@@ -30,6 +30,12 @@ import { restoredRule, type MeterRule } from "@core/dataMeter";
 import type { DevicePause } from "@core/devicePause";
 import type { DeviceGroup } from "@core/deviceGroup";
 import type { AlertSeverity } from "@core/alertDefinitions";
+import {
+  initialReportHistorySinceMs,
+  REPORT_RETENTION_MS,
+  type OutageReport,
+  type WatchedSilence,
+} from "@core/postmortem";
 
 /** One device's aggregated throughput for a closed minute — the row /api/clients
  *  serves as `history` behind the 6-hour chart. Recorded once a minute by the
@@ -88,8 +94,11 @@ export interface AlertEpisode {
   startMs: number;
   /** null while the flag is still set. */
   endMs: number | null;
-  /** What was announced. Absent where the wording is a constant the UI looks up. */
+  /** What was announced: a catalog key the UI resolves in its own language, or
+   *  (on rows written by older builds) the English sentence itself. */
   label?: string;
+  /** Interpolation values for `label`, on alerts whose wording names a subject. */
+  labelVars?: Record<string, string | number>;
   severity?: AlertSeverity;
 }
 
@@ -99,10 +108,9 @@ export interface HistoryStore {
   commit(deltas: MinuteBucket[], cursor: SampleCursor): Promise<void>;
   /** Buckets whose minute (epoch seconds) falls within [startSec, endSec]. */
   readMinutes(startSec: number, endSec: number): Promise<MinuteBucket[]>;
-  /** Fold minutes older than the current calendar year into monthly archive
-   *  rows, then drop them from the minute store — the same trade the historian's
-   *  server-side EnergyStore makes, so an install that runs for years doesn't
-   *  keep one row per minute forever. Returns how many minutes were archived. */
+  /** Fold minutes older than the rolling 12 months into monthly archive rows,
+   *  then drop them from the minute store, the same trade the historian's
+   *  EnergyStore makes. Returns how many minutes were archived. */
   compactEnergy(nowMs?: number): Promise<number>;
   /** Archived monthly summaries, oldest first. */
   readMonths(): Promise<MonthBucket[]>;
@@ -159,6 +167,16 @@ export interface HistoryStore {
   putSamples(samples: TelemetrySample[], nowMs?: number): Promise<void>;
   /** Raw samples from the last `minutes`, oldest first — the main charts' backfill. */
   readSamples(minutes: number, nowMs?: number): Promise<TelemetrySample[]>;
+  /** Keep an outage report. A report already held under the same id stands:
+   *  an episode closes once, and the first report is the one frozen at its close. */
+  putReport(report: OutageReport, nowMs?: number): Promise<void>;
+  /** Reports ended within `windowMs` (at most retention), newest first. */
+  readReports(nowMs?: number, windowMs?: number): Promise<OutageReport[]>;
+  /** From when the report history is complete, decided on first ask and kept. */
+  readReportHistorySince(nowMs?: number): Promise<number>;
+  /** The dish silence the drains are watching, kept across worker teardown. */
+  readDishSilence(): Promise<WatchedSilence | null>;
+  writeDishSilence(silence: WatchedSilence | null): Promise<void>;
 }
 
 const OBSTRUCTION_RETENTION_MS = 7 * 24 * 3_600_000;
@@ -200,6 +218,7 @@ function episodesForTransitions(
           startMs: transition.atMs,
           endMs: null,
           label: transition.spec.firing,
+          labelVars: transition.spec.vars,
           severity: transition.spec.severity,
         });
     } else if (open) {
@@ -234,8 +253,9 @@ export async function applyDrain(
 // --- IndexedDB (service worker) ---
 
 const DB_NAME = "dishylink-history";
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const MINUTES = "minutes";
+const REPORTS = "reports";
 const MONTHS = "months";
 const META = "meta";
 const OUTAGES = "outages";
@@ -246,6 +266,8 @@ const CLIENT_MINUTES = "clientMinutes";
 const CLIENT_SAMPLES = "clientSamples";
 const CURSOR_KEY = "cursor";
 const RADIO_CURRENT_KEY = "radioCurrent";
+const REPORT_HISTORY_SINCE_KEY = "reportHistorySince";
+const DISH_SILENCE_KEY = "dishSilence";
 const CLIENT_TOTALS_KEY = "clientTotals";
 const METER_RULES_KEY = "meterRules";
 const DEVICE_PAUSES_KEY = "devicePauses";
@@ -303,6 +325,7 @@ function openDatabase(name: string): Promise<IDBDatabase> {
       // historian's server-side EnergyStore, whose per-minute detail is capped
       // to the current year with older months folded in the same shape.
       if (!db.objectStoreNames.contains(MONTHS)) db.createObjectStore(MONTHS, { keyPath: "month" });
+      if (!db.objectStoreNames.contains(REPORTS)) db.createObjectStore(REPORTS, { keyPath: "id" });
     };
     open.onsuccess = () => resolve(open.result);
     open.onerror = () => reject(open.error);
@@ -343,7 +366,7 @@ export class IndexedDbHistory implements HistoryStore {
   }
 
   async compactEnergy(nowMs: number = Date.now()): Promise<number> {
-    const cutoffSec = startOfYearSec(new Date(nowMs));
+    const cutoffSec = minuteRetentionStartSec(new Date(nowMs));
     const tx = this.db.transaction([MINUTES, MONTHS], "readwrite");
     const minutes = tx.objectStore(MINUTES);
     const months = tx.objectStore(MONTHS);
@@ -578,6 +601,54 @@ export class IndexedDbHistory implements HistoryStore {
     );
     return rows.sort((a, b) => a.timestampMs - b.timestampMs);
   }
+
+  async putReport(report: OutageReport, nowMs: number = Date.now()): Promise<void> {
+    const tx = this.db.transaction(REPORTS, "readwrite");
+    const store = tx.objectStore(REPORTS);
+    const existing = await request<OutageReport | undefined>(store.get(report.id));
+    if (!existing) store.put(report);
+    const cutoff = nowMs - REPORT_RETENTION_MS;
+    const all = await request<OutageReport[]>(store.getAll());
+    for (const stale of all) if (stale.endMs < cutoff) store.delete(stale.id);
+    await transactionDone(tx);
+  }
+
+  async readReports(
+    nowMs: number = Date.now(),
+    windowMs: number = REPORT_RETENTION_MS,
+  ): Promise<OutageReport[]> {
+    const tx = this.db.transaction(REPORTS, "readonly");
+    const all = await request<OutageReport[]>(tx.objectStore(REPORTS).getAll());
+    const cutoff = nowMs - Math.min(windowMs, REPORT_RETENTION_MS);
+    return all.filter((report) => report.endMs >= cutoff).sort((a, b) => b.endMs - a.endMs);
+  }
+
+  async readReportHistorySince(nowMs: number = Date.now()): Promise<number> {
+    const tx = this.db.transaction([REPORTS, META], "readwrite");
+    const meta = tx.objectStore(META);
+    const stored = await request<number | undefined>(meta.get(REPORT_HISTORY_SINCE_KEY));
+    if (typeof stored === "number") return stored;
+    const held = await request<number>(tx.objectStore(REPORTS).count());
+    const since = initialReportHistorySinceMs(nowMs, held > 0);
+    meta.put(since, REPORT_HISTORY_SINCE_KEY);
+    await transactionDone(tx);
+    return since;
+  }
+
+  async readDishSilence(): Promise<WatchedSilence | null> {
+    const tx = this.db.transaction(META, "readonly");
+    const stored = await request<WatchedSilence | undefined>(
+      tx.objectStore(META).get(DISH_SILENCE_KEY),
+    );
+    return stored ?? null;
+  }
+
+  async writeDishSilence(silence: WatchedSilence | null): Promise<void> {
+    const tx = this.db.transaction(META, "readwrite");
+    if (silence) tx.objectStore(META).put(silence, DISH_SILENCE_KEY);
+    else tx.objectStore(META).delete(DISH_SILENCE_KEY);
+    await transactionDone(tx);
+  }
 }
 
 /** Drop the storage-only `id` prefix from a stored client row. */
@@ -598,6 +669,9 @@ export class InMemoryHistory implements HistoryStore {
   private readonly clientMinutes = new Map<string, ClientMinuteRow>();
   private readonly clientSamples = new Map<string, ClientSampleRow>();
   private readonly samples = new Map<number, TelemetrySample>();
+  private readonly reports = new Map<string, OutageReport>();
+  private reportHistorySince: number | null = null;
+  private dishSilence: WatchedSilence | null = null;
   private totalsSnapshot: TotalsSnapshot | null = null;
   private meterRules: MeterRule[] = [];
   private devicePauses: DevicePause[] = [];
@@ -621,7 +695,7 @@ export class InMemoryHistory implements HistoryStore {
   }
 
   async compactEnergy(nowMs: number = Date.now()): Promise<number> {
-    const cutoffSec = startOfYearSec(new Date(nowMs));
+    const cutoffSec = minuteRetentionStartSec(new Date(nowMs));
     const expired = [...this.minutes.values()].filter((bucket) => bucket.minute < cutoffSec);
     if (expired.length === 0) return 0;
     for (const [month, delta] of foldMinutesToMonths(expired)) {
@@ -768,5 +842,34 @@ export class InMemoryHistory implements HistoryStore {
     return [...this.samples.values()]
       .filter((s) => s.timestampMs >= floor)
       .sort((a, b) => a.timestampMs - b.timestampMs);
+  }
+
+  async putReport(report: OutageReport, nowMs: number = Date.now()): Promise<void> {
+    if (!this.reports.has(report.id)) this.reports.set(report.id, report);
+    const cutoff = nowMs - REPORT_RETENTION_MS;
+    for (const [id, stale] of this.reports) if (stale.endMs < cutoff) this.reports.delete(id);
+  }
+
+  async readReports(
+    nowMs: number = Date.now(),
+    windowMs: number = REPORT_RETENTION_MS,
+  ): Promise<OutageReport[]> {
+    const cutoff = nowMs - Math.min(windowMs, REPORT_RETENTION_MS);
+    return [...this.reports.values()]
+      .filter((report) => report.endMs >= cutoff)
+      .sort((a, b) => b.endMs - a.endMs);
+  }
+
+  async readReportHistorySince(nowMs: number = Date.now()): Promise<number> {
+    this.reportHistorySince ??= initialReportHistorySinceMs(nowMs, this.reports.size > 0);
+    return this.reportHistorySince;
+  }
+
+  async readDishSilence(): Promise<WatchedSilence | null> {
+    return this.dishSilence;
+  }
+
+  async writeDishSilence(silence: WatchedSilence | null): Promise<void> {
+    this.dishSilence = silence;
   }
 }

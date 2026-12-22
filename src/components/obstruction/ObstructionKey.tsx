@@ -1,6 +1,7 @@
 // Legend and stat blocks under the dome. The standard card shows the obstruction
 // half; the immersive view adds the satellite entries and the live feed stats.
 
+import { useTranslation } from "react-i18next";
 import type { DishObstructionStatsJson } from "@core/dishClient";
 import type { SatelliteFeed } from "../../hooks/useSatellites";
 import { StatLabel } from "../shared/InfoDot";
@@ -32,18 +33,21 @@ export function ObstructionKey({
   withServing?: boolean;
   centred?: boolean;
 }) {
+  const { t } = useTranslation();
   return (
     <div className={`${skyLegendClass}${centred ? " justify-center" : ""}`}>
       <span className={legendItem}>
         <span className={legendCell} style={{ background: "var(--sky-unmapped)", opacity: 0.45 }} />
-        Unmapped
+        {t("obstruction.legendUnmapped")}
       </span>
-      <LegendEntry color='var(--sky-clear)' label='Clear view' />
-      <LegendEntry color='var(--sky-partial)' label='Partial' />
-      <LegendEntry color='var(--sky-obstructed)' label='Obstructions' />
-      {withServing && <LegendEntry color='var(--chart-warm)' label='Serving satellite' />}
-      {withServing && <LegendEntry color='#f0c42e' label='Line of sight' />}
-      {withServing && <LegendEntry color='#5eb0ff' label='Preview link' />}
+      <LegendEntry color='var(--sky-clear)' label={t("obstruction.legendClear")} />
+      <LegendEntry color='var(--sky-partial)' label={t("obstruction.legendPartial")} />
+      <LegendEntry color='var(--sky-obstructed)' label={t("obstruction.legendObstructions")} />
+      {withServing && (
+        <LegendEntry color='var(--chart-warm)' label={t("obstruction.legendServing")} />
+      )}
+      {withServing && <LegendEntry color='#f0c42e' label={t("obstruction.legendLineOfSight")} />}
+      {withServing && <LegendEntry color='#5eb0ff' label={t("obstruction.legendPreviewLink")} />}
     </div>
   );
 }
@@ -90,6 +94,7 @@ export function ObstructionStats({
   /** Centres each figure in its column, for chrome floating over a scene. */
   centred?: boolean;
 }) {
+  const { t } = useTranslation();
   const fractionObstructed = obstructionStats?.fractionObstructed ?? 0;
   const validHours = (obstructionStats?.validS ?? 0) / 3600;
   const stats = satellites?.stats;
@@ -99,38 +104,49 @@ export function ObstructionStats({
     <div className={skyStatsClass}>
       <Stat
         centred={centred}
-        label='Sky obstructed'
+        label={t("metrics.skyObstructed")}
         value={`${(fractionObstructed * 100).toFixed(2)}%`}
       />
-      <Stat centred={centred} label='Observed for' value={`${validHours.toFixed(1)} h`} />
+      <Stat
+        centred={centred}
+        label={t("obstruction.observedFor")}
+        value={t("obstruction.observedHours", { hours: validHours.toFixed(1) })}
+      />
       {showFeed && (
         <>
           <Stat
-            label='Satellites overhead'
-            value={`${stats.inViewCount} · ${stats.serviceableCount} serviceable`}
-            tip="Starlink satellites currently above your horizon. 'Serviceable' ones are high enough (above ~25° elevation) that your dish could actually lock onto them."
+            label={t("obstruction.satellitesOverhead")}
+            value={t("obstruction.overheadValue", {
+              inView: stats.inViewCount,
+              serviceable: stats.serviceableCount,
+            })}
+            tip={t("obstruction.satellitesOverheadTip")}
           />
           <Stat
-            label='Next 30 min minimum'
+            label={t("obstruction.next30Min")}
             value={
               stats.forecastMinServiceable30m === null
                 ? "…"
-                : `${stats.forecastMinServiceable30m} serviceable`
+                : t("obstruction.serviceableCount", { count: stats.forecastMinServiceable30m })
             }
-            tip="The fewest serviceable satellites at any moment over the next 30 minutes, from SpaceX's published orbits. A low number can mean brief drops as satellites hand off."
+            tip={t("obstruction.next30MinTip")}
           />
           <Stat
             fullWidth
-            label='Likely serving satellite'
+            label={t("obstruction.likelyServing")}
             value={
               stats.servingCandidate
-                ? `${stats.servingCandidate.name} · ${stats.servingCandidate.elevationDeg.toFixed(0)}° el · ${stats.servingCandidate.rangeKm.toFixed(0)} km`
-                : "none above 25°"
+                ? t("obstruction.servingValue", {
+                    name: stats.servingCandidate.name,
+                    elevation: stats.servingCandidate.elevationDeg.toFixed(0),
+                    range: stats.servingCandidate.rangeKm.toFixed(0),
+                  })
+                : t("obstruction.noneAbove25")
             }
             tip={
               stats.servingThroughObstruction
-                ? "Every serviceable satellite sits in a red (obstructed) or unmapped cell of the dish's map — no known communication report. This is the highest one left — a guess, not a confident lock."
-                : "Our best guess at the satellite your dish is talking to right now, inferred from live orbits and cells with a known communication report (clear or partial). The highest eligible bird wins each update."
+                ? t("obstruction.servingBlockedTip")
+                : t("obstruction.likelyServingTip")
             }
           />
         </>

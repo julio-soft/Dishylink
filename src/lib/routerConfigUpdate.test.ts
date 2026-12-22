@@ -46,12 +46,35 @@ describe("applyRouterConfigUpdate", () => {
         UPDATE,
         replying({ status: 502, body: { error: "device_call_failed", message: "socket hang up" } }),
       ),
-    ).rejects.toThrow("Starlink couldn't apply the change: socket hang up");
+    ).rejects.toMatchObject({
+      key: "errors.cloudCouldNotApply",
+      vars: { message: "socket hang up" },
+    });
+  });
+
+  it("words a refusal from the host by its own key, keeping its variables", async () => {
+    await expect(
+      applyRouterConfigUpdate(
+        UPDATE,
+        replying({
+          status: 502,
+          body: {
+            error: "device_call_failed",
+            message: "errors.networkPasswordMissing",
+            key: "errors.networkPasswordMissing",
+            vars: { ssid: "Guest room" },
+          },
+        }),
+      ),
+    ).rejects.toMatchObject({
+      key: "errors.networkPasswordMissing",
+      vars: { ssid: "Guest room" },
+    });
   });
 
   it("falls back to the status when the body carries no message", async () => {
     await expect(
       applyRouterConfigUpdate(UPDATE, replying({ status: 503, body: {} })),
-    ).rejects.toThrow("HTTP 503");
+    ).rejects.toMatchObject({ vars: { message: "HTTP 503" } });
   });
 });

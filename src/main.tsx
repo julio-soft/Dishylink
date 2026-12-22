@@ -1,4 +1,5 @@
 import "./devMeasureGuard.ts";
+import "./i18n";
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import "./index.css";
@@ -8,7 +9,9 @@ import { setCloudHost } from "./lib/cloudHost.ts";
 import { bindNotifications } from "./lib/notifications.ts";
 import { setRecorderInProcess } from "./lib/apiHost.ts";
 import { setRouterAddressHost } from "./lib/routerAddressHost.ts";
+import { setDishAddressHost } from "./lib/dishAddressHost.ts";
 import { setSelfDeviceHost } from "./lib/selfDeviceHost.ts";
+import { setLocaleHost } from "./lib/locale.ts";
 
 // The Electron preload exposes window.dishlink. Marking the root lets the desktop
 // build reserve space for the macOS traffic lights and make its top bar draggable,
@@ -28,6 +31,9 @@ if (desktop) {
   // Only a build serving its own /api has the recorder in this process, where it
   // cannot be down while this window is asking — see recorderRunsInHostProcess.
   void desktop.recorderInProcess().then(setRecorderInProcess);
+  // Main posts notifications and builds the tray menu with no window open, so it
+  // is told which language this window uses.
+  if (desktop.setLocale) setLocaleHost({ write: desktop.setLocale });
   // Main owns where the router is dialled, because the recorder there dials it
   // with no window open. Only in a build that serves itself, though: a dev-server
   // page's /router/* calls are carried by Vite, not by main, so main's copy of the
@@ -39,6 +45,17 @@ if (desktop) {
       read: () => read(),
       // Main reaches any LAN address it is given, so the only way a write fails
       // here is an address it could not parse.
+      write: async (address) => {
+        const addresses = await write(address);
+        return addresses ? { ok: true, addresses } : { ok: false, reason: "invalid" };
+      },
+    });
+  }
+  if (!import.meta.env.DEV && desktop.dishAddress && desktop.setDishAddress) {
+    const read = desktop.dishAddress;
+    const write = desktop.setDishAddress;
+    setDishAddressHost({
+      read: () => read(),
       write: async (address) => {
         const addresses = await write(address);
         return addresses ? { ok: true, addresses } : { ok: false, reason: "invalid" };
@@ -58,6 +75,21 @@ if (import.meta.env.DEV || !desktop) {
     read: readAddresses,
     write: async (address) => {
       const response = await fetch("/router-address", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ address }),
+      });
+      if (!response.ok) return { ok: false, reason: "invalid" };
+      return { ok: true, addresses: await response.json() };
+    },
+  });
+  setDishAddressHost({
+    read: async () => {
+      const response = await fetch("/dish-address");
+      return (await response.json()) as { dish: string | null; dishDefault: string };
+    },
+    write: async (address) => {
+      const response = await fetch("/dish-address", {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ address }),

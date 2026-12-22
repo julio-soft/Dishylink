@@ -13,6 +13,7 @@ import {
   decodeHistoryWindow,
   decodeOutageEvents,
   decodeRadioReadings,
+  decodeWifiHistoryEvents,
   isStarlinkOutage,
 } from "@core/telemetry";
 import {
@@ -28,7 +29,15 @@ import { loadSelfDeviceClientId } from "./selfDevice";
 import { runMeters } from "./meterEnforcement";
 import type { MeterHost } from "./meterHost";
 import { usageKey } from "@core/clientUsage";
-import { applyDrain, IndexedDbHistory, type ClientMinuteRow, type HistoryStore } from "./history";
+import {
+  applyDrain,
+  IndexedDbHistory,
+  type AlertEpisode,
+  type ClientMinuteRow,
+  type HistoryStore,
+} from "./history";
+import { recordOutageReports } from "./outageReports";
+import { foldDishCheck } from "@core/postmortem";
 import { packObstructionCells } from "./obstruction";
 import { dishHandleUrl, routerHandleUrl } from "./endpoints";
 
@@ -42,6 +51,10 @@ const OBSTRUCTION_INTERVAL_MS = 3_600_000; // one snapshot an hour, as the histo
 // while tolerating alarm jitter, and the counter delta is valid across any gap
 // the counter did not reset. Tune against real inter-drain gaps if they run wide.
 const CLIENT_MAX_GAP_MS = 5 * 60_000;
+// The gap between two failed dish checks still counted as watched. Tighter than
+// the odometer's: a late alarm here only undercounts a silence, while a closed
+// browser or a sleeping machine counted as watched would inflate it by hours.
+const DISH_CHECK_MAX_GAP_MS = 2 * 60_000;
 
 let pendingSelfTraffic = { receivedBytes: 0, sentBytes: 0 };
 
@@ -89,12 +102,12 @@ async function recordAlerts(
   store: HistoryStore,
   observation: AlertObservation,
   nowMs: number,
-): Promise<{ transitions: AlertTransition[]; active: AlertState[] }> {
+): Promise<{ transitions: AlertTransition[]; active: AlertState[]; open: AlertEpisode[] }> {
   const open = (await store.readAlerts(nowMs)).filter((episode) => episode.endMs === null);
   const engine = new AlertEngine(open.map((e) => ({ source: e.source, key: e.key })));
   const transitions = engine.update(observation);
   if (transitions.length > 0) await store.applyAlertTransitions(transitions, nowMs);
-  return { transitions, active: engine.activeAlerts() };
+  return { transitions, active: engine.activeAlerts(), open };
 }
 
 export async function drainOnce(host: MeterHost): Promise<DrainResult> {
@@ -154,6 +167,13 @@ export async function drainOnce(host: MeterHost): Promise<DrainResult> {
   // unreachable (or non-Starlink) router surfaces as its own unreachability
   // alert, not as a dropped tick.
   const dish = await readDishAlerts(client);
+  const silence = foldDishCheck(
+    await store.readDishSilence(),
+    dish.alerts !== null,
+    dish.atMs,
+    DISH_CHECK_MAX_GAP_MS,
+  );
+  await store.writeDishSilence(silence.silence);
   const router = await readRouterAlerts(store);
   const observation: AlertObservation = {
     dish,
@@ -165,7 +185,8 @@ export async function drainOnce(host: MeterHost): Promise<DrainResult> {
     ...(starlinkOutage === null ? {} : { system: { alerts: { starlinkOutage }, atMs: now } }),
   };
   await drainObstruction(store, client).catch(() => {});
-  const { transitions, active } = await recordAlerts(store, observation, now);
+  const { transitions, active, open } = await recordAlerts(store, observation, now);
+  await recordOutageReports(store, open, transitions, now, silence.endedWatchedMs).catch(() => {});
   // Run on the clock, not on the router's reply: a cycle rolls whether or not the
   // router answered, and a rule whose device is away still has to release the
   // pause it applied when the cycle turns over.
@@ -215,9 +236,10 @@ async function drainObstruction(store: HistoryStore, dish: DishClient): Promise<
   });
 }
 
-/** Poll the router's own feeds — radio temperatures, its clients, and its alert
- *  set, which is what comes back. Best-effort: get_radio_stats and get_status are
- *  the safe RPCs the historian already polls (never get_ping). A router that is
+/** Poll the router's own feeds — radio temperatures, its clients, its event log
+ *  (band switches, power cycles), and its alert set, which is what comes back.
+ *  Best-effort: get_radio_stats, get_status and get_history are the safe RPCs
+ *  the historian already polls (never get_ping). A router that is
  *  absent entirely (bypass mode, a third-party router) is reported as unanswered
  *  rather than as clear, the same as one that is merely unreachable. */
 async function readRouterAlerts(
@@ -227,14 +249,17 @@ async function readRouterAlerts(
     const router = chargeToSelf(await DishClient.load("router", { handleUrl: routerHandleUrl() }));
     // Settled, not all-or-nothing: one RPC faltering (an unreachable client poll)
     // must not drop the radio and status feeds that shared the round trip.
-    const [stats, status, clients] = await Promise.allSettled([
+    const [stats, status, clients, history] = await Promise.allSettled([
       router.getRadioStats(AbortSignal.timeout(DRAIN_TIMEOUT_MS)),
       router.getRouterStatus(AbortSignal.timeout(DRAIN_TIMEOUT_MS)),
       router.getWifiClients(AbortSignal.timeout(DRAIN_TIMEOUT_MS)),
+      router.getWifiHistory(AbortSignal.timeout(DRAIN_TIMEOUT_MS)),
     ]);
     const now = Date.now();
     if (stats.status === "fulfilled") await store.putRadio(decodeRadioReadings(stats.value), now);
     if (clients.status === "fulfilled") await recordClients(store, clients.value, now);
+    if (history.status === "fulfilled")
+      await store.putOutages(decodeWifiHistoryEvents(history.value), now);
     return {
       reading: {
         alerts: status.status === "fulfilled" ? (status.value.alerts ?? {}) : null,
@@ -321,6 +346,7 @@ async function recordClients(
       liveKeys,
       c.captiveClientId,
       c === selfRow ? selfTraffic : undefined,
+      c.ipAddress,
     );
   odometer.compact(now);
   await store.writeTotalsSnapshot(odometer.toSnapshot());

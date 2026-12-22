@@ -21,13 +21,14 @@ import {
   readJsonLines,
   writeJsonLinesAtomically,
 } from "./jsonLinesFile.mts";
-import { canonicalCause } from "../core/telemetry.ts";
+import { canonicalCause, type BandSwitch } from "../core/telemetry.ts";
 
 export interface StoredEvent {
   startMs: number;
   durationMs: number;
   cause: string;
   severity: "advisory" | "warning" | "critical";
+  bandSwitch?: BandSwitch;
 }
 
 // 48 hours. The event log is a "what happened recently" panel, not an archive;
@@ -63,13 +64,20 @@ export class EventStore {
   /**
    * Fold in what the dish currently reports. Returns how many entries were new
    * or changed, so a quiet poll costs no disk write.
+   *
+   * One already past the window is not new: the dish goes on listing it, and flush
+   * would drop it again, so admitting it rewrote the file on every poll.
    */
   upsert(incoming: StoredEvent[]): number {
+    const cutoffMs = Date.now() - RETENTION_MS;
     let changed = 0;
     for (const event of incoming) {
+      if (event.startMs < cutoffMs) continue;
       const existing = this.events.get(keyOf(event));
       // A known outage whose duration has grown is the same outage, still running.
-      if (existing && existing.durationMs >= event.durationMs) continue;
+      // An entry missing its band-switch details takes them from a later sighting.
+      const gainsDetails = existing && !existing.bandSwitch && event.bandSwitch;
+      if (existing && existing.durationMs >= event.durationMs && !gainsDetails) continue;
       this.events.set(keyOf(event), event);
       changed++;
     }

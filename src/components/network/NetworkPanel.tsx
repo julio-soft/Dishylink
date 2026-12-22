@@ -5,6 +5,7 @@
 // a device, and hands off. The rows and both detail views live beside it.
 
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { Trans, useTranslation } from "react-i18next";
 import {
   CLIENTS_POLL_MS,
   CLOUD_CLIENTS_POLL_MS,
@@ -40,25 +41,34 @@ import { useOuiRegistry } from "../../hooks/useOuiRegistry";
 import { useClientTotals } from "../../hooks/useClientTotals";
 import { useNow } from "../../hooks/useNow";
 import { usageKey } from "@core/clientUsage";
-import { clientHasCounters } from "@core/dishClient";
+import { clientHasCounters, type WifiClientJson } from "@core/dishClient";
 import { clientEntryKey, displayName, isClientDevice, liveThroughputMbps } from "./networkFormat";
 import type { MemberCandidate } from "./rules/allowanceTerms";
+import { PauseAllButton } from "./PauseAllButton";
+import { ScheduledPauseDialog } from "./ScheduledPauseDialog";
+import { ScheduledPauseOverview } from "./ScheduledPauseOverview";
+import { useDeviceGroups } from "../../hooks/useDeviceGroups";
 
 export function NetworkPanel({
   network,
   unreachable,
+  initialSelectedKey = null,
   onClose,
 }: {
   network: RouterNetwork;
   /** Why the router is silent, when it is. Null while it is answering. */
   unreachable: RouterUnreachable | null;
+  /** A device to open on, as its `clientEntryKey`: set when another surface
+   *  (an event's detail) links to a device. */
+  initialSelectedKey?: string | null;
   onClose: () => void;
 }) {
-  const [selectedKey, setSelectedKey] = useState<string | null>(null);
+  const { t } = useTranslation();
+  const [selectedKey, setSelectedKey] = useState<string | null>(initialSelectedKey);
 
   return (
     <DetailsModal
-      title='Network'
+      title={t("navigation.network")}
       size='wide'
       onClose={onClose}
       onBack={selectedKey ? () => setSelectedKey(null) : undefined}
@@ -86,7 +96,9 @@ function NetworkPanelBody({
   selectedKey: string | null;
   onSelect: (entryKey: string | null) => void;
 }) {
+  const { t } = useTranslation();
   const [tab, setTab] = useState<"connected" | "nodes" | "rules">("connected");
+  const [schedulingPause, setSchedulingPause] = useState(false);
   useOuiRegistry();
   // Radio temps come from the historian, not the router directly. Poll only
   // while the panel is mounted (i.e. the Network panel is open).
@@ -107,6 +119,14 @@ function NetworkPanelBody({
   const accountUnavailable = cloudStatus !== "loading" && cloudStatus !== "ready";
   const needsAccount = cloudStatus === "not-connected";
   const needsSelfDevice = selfDeviceHost() !== null && selfResolved && !selfIdentified(self);
+  // The same two conditions a single device's pause control needs: an account
+  // to send the writes, and knowing which row is this device, without which a
+  // pause of "everything else" could take this device too.
+  const bulkPauseAvailable = cloudStatus === "ready" && selfIdentified(self);
+  const isViewer = (device: WifiClientJson) => matchesSelf(device, self);
+  // Schedules already on the recorder: the overview lists them, and the quick
+  // form checks them so it updates one rather than creating a twin.
+  const deviceGroups = useDeviceGroups();
 
   /** The LAN is silent and the account is answering in its place. */
   const viaCloud = network.clientsSource === "cloud";
@@ -159,7 +179,7 @@ function NetworkPanelBody({
       const held = byKey.get(clientKey);
       byKey.set(clientKey, {
         clientKey,
-        name: displayName(client),
+        name: displayName(client, t),
         macAddress: client.macAddress ?? held?.macAddress ?? "",
         active: true,
         lastSeenMs: held?.lastSeenMs ?? 0,
@@ -167,10 +187,10 @@ function NetworkPanelBody({
       });
     }
     return [...byKey.values()];
-  }, [totals, devices, resolveMeterKey]);
+  }, [totals, devices, resolveMeterKey, t]);
 
   if (network.routerReachable === null) {
-    return <Loading message='Contacting the router…' />;
+    return <Loading message={t("settings.contactingRouter")} />;
   }
   // Branch on the diagnosis rather than on `routerReachable` again: it is
   // derived from that same flag, so this cannot render an empty callout.
@@ -197,7 +217,7 @@ function NetworkPanelBody({
     );
   }
 
-  const nodes = buildNodeRoster(network.clients, network.wifiConfig);
+  const nodes = buildNodeRoster(network.clients, network.wifiConfig, t);
 
   const selectedNode = selectedKey
     ? nodes.find((node) => node.client?.macAddress === selectedKey)
@@ -248,14 +268,17 @@ function NetworkPanelBody({
     <div>
       <SegmentedControl
         variant='glider'
-        label='Network view'
+        label={t("network.viewLabel")}
         className='mb-3.5'
         value={tab}
         onChange={setTab}
         options={[
-          { value: "connected", label: <TabLabel text='Connected' count={devices.length} /> },
-          { value: "nodes", label: <TabLabel text='Nodes' count={nodes.length} /> },
-          { value: "rules", label: <TabLabel text='Rules' /> },
+          {
+            value: "connected",
+            label: <TabLabel text={t("network.tabConnected")} count={devices.length} />,
+          },
+          { value: "nodes", label: <TabLabel text={t("network.tabNodes")} count={nodes.length} /> },
+          { value: "rules", label: <TabLabel text={t("network.tabRules")} /> },
         ]}
       />
 
@@ -265,15 +288,14 @@ function NetworkPanelBody({
         <Callout
           tone='info'
           className='mb-2.5'
-          dismissLabel='Dismiss this note'
+          dismissLabel={t("network.dismissNote")}
           onDismiss={() => {
             setAccountRosterNoticeDismissed(true);
             setNoticeDismissed(true);
           }}
         >
-          {unreachable ? `${unreachable.message} ` : ""}These devices come from your Starlink
-          account, so they refresh every {CLOUD_CLIENTS_POLL_MS / 1000}&nbsp;s and carry no live
-          throughput.
+          {unreachable ? `${unreachable.message} ` : ""}
+          {t("network.cloudRosterNote", { seconds: CLOUD_CLIENTS_POLL_MS / 1000 })}
         </Callout>
       )}
 
@@ -282,13 +304,29 @@ function NetworkPanelBody({
           {viaCloud && network.accountRosterError && (
             <div className='mb-2 text-[11.5px] text-destructive'>{network.accountRosterError}</div>
           )}
+          {/* Pauses already scheduled, switchable without leaving the list. */}
+          <ScheduledPauseOverview deviceGroups={deviceGroups} />
           <ListSection
-            caption={`${devices.length} device${devices.length === 1 ? "" : "s"} · ${
+            actions={
+              bulkPauseAvailable && sortedDevices.length > 0 ? (
+                <>
+                  <PauseAllButton devices={sortedDevices} isViewer={isViewer} />
+                  <ScheduledPauseDialog
+                    devices={sortedDevices}
+                    isViewer={isViewer}
+                    deviceGroups={deviceGroups}
+                    open={schedulingPause}
+                    onOpenChange={setSchedulingPause}
+                  />
+                </>
+              ) : undefined
+            }
+            caption={`${t("network.deviceCount", { count: devices.length })} · ${
               viaCloud
                 ? network.accountRosterError
-                  ? "via your Starlink account, no longer refreshing"
-                  : `via your Starlink account, refreshed every ${CLOUD_CLIENTS_POLL_MS / 1000} s`
-                : `live from the router, refreshed every ${CLIENTS_POLL_MS / 1000} s`
+                  ? t("network.viaAccountStale")
+                  : t("network.viaAccount", { seconds: CLOUD_CLIENTS_POLL_MS / 1000 })
+                : t("network.liveFromRouter", { seconds: CLIENTS_POLL_MS / 1000 })
             }`}
           >
             {sortedDevices.map((client, index) => (
@@ -302,35 +340,34 @@ function NetworkPanelBody({
           </ListSection>
           {(accountUnavailable || needsSelfDevice) && (
             <Callout tone='info' iconSeverity='warn' className='mt-2.5'>
-              Pause feature disabled! To enable,{" "}
-              {accountUnavailable && (
-                <>
-                  <button
-                    type='button'
-                    className={inlineLinkButton}
-                    onClick={() => requestPanel("account")}
-                  >
-                    {needsAccount ? "sign in" : "reconnect"}
-                  </button>{" "}
-                  to your Starlink account
-                </>
-              )}
-              {accountUnavailable && needsSelfDevice && " and "}
-              {needsSelfDevice && (
-                <>
-                  pick the current device you are using under app&rsquo;s{" "}
-                  <button
-                    type='button'
-                    className={inlineLinkButton}
-                    onClick={() => requestPanel("settings", "app")}
-                  >
-                    settings
-                  </button>
-                </>
-              )}
-              .
-              {needsSelfDevice &&
-                " That keeps your own device off the list of things this app can cut off."}
+              <Trans
+                i18nKey={
+                  accountUnavailable && needsSelfDevice
+                    ? "network.pauseDisabledBoth"
+                    : accountUnavailable
+                      ? "network.pauseDisabledAccount"
+                      : "network.pauseDisabledSelf"
+                }
+                values={{
+                  action: needsAccount ? t("network.signIn") : t("network.reconnect"),
+                }}
+                components={{
+                  account: (
+                    <button
+                      type='button'
+                      className={inlineLinkButton}
+                      onClick={() => requestPanel("account")}
+                    />
+                  ),
+                  settings: (
+                    <button
+                      type='button'
+                      className={inlineLinkButton}
+                      onClick={() => requestPanel("settings", "app")}
+                    />
+                  ),
+                }}
+              />
             </Callout>
           )}
           {/* The device list is where a split record is noticed — one name on two
@@ -352,7 +389,7 @@ function NetworkPanelBody({
       )}
 
       {tab === "nodes" && (
-        <ListSection caption='Router and mesh nodes'>
+        <ListSection caption={t("network.nodesCaption")}>
           {nodes.map((node) => (
             <NetworkRow
               key={node.key}
@@ -361,7 +398,7 @@ function NetworkPanelBody({
               sub={node.status}
               band={
                 node.devices.length
-                  ? `${node.devices.length} device${node.devices.length === 1 ? "" : "s"}`
+                  ? t("network.deviceCount", { count: node.devices.length })
                   : undefined
               }
               showChevron={node.connected}
@@ -387,11 +424,25 @@ function TabLabel({ text, count }: { text: string; count?: number }) {
 }
 
 /** Caption line plus the scrolling row list — identical framing on both tabs. */
-function ListSection({ caption, children }: { caption: string; children: React.ReactNode }) {
+function ListSection({
+  caption,
+  actions,
+  children,
+}: {
+  caption: string;
+  /** Small controls at the caption's right, acting on the whole list. */
+  actions?: React.ReactNode;
+  children: React.ReactNode;
+}) {
   return (
     <>
-      <div className='text-[11.5px] font-medium text-muted-foreground' style={{ marginBottom: 8 }}>
-        {caption}
+      <div
+        className='flex items-center justify-between gap-2 text-[11.5px] font-medium text-muted-foreground'
+        style={{ marginBottom: 8 }}
+      >
+        <span className='min-w-0 truncate'>{caption}</span>
+        {/* Negative margin keeps the caption line its own height with the buttons in it. */}
+        {actions && <span className='-my-1 flex flex-none items-center gap-1.5'>{actions}</span>}
       </div>
       <div className='thin-scroll flex max-h-[660px] flex-col gap-1.5 overflow-y-auto'>
         {children}

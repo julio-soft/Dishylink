@@ -12,6 +12,7 @@
 
 import { energyRangeBounds, RANGES, summarizeEnergy, type Range } from "@core/energySummary";
 import { ClientTotalsCore, migrateSnapshot } from "@core/clientTotals";
+import { reportWindowMs } from "@core/postmortem";
 import {
   announcementSubject,
   announcesAsGroup,
@@ -35,10 +36,7 @@ import { NO_METER_HOST, type MeterHost } from "./meterHost";
 import { retireMeterAlert, retireProjectedOut } from "./meterEnforcement";
 import { resolveRows, foldMinuteCollisions } from "@core/clientHistory";
 import type { ClientSampleRow, HistoryStore } from "./history";
-
-// The alert keys the dish raises for heat; /api/thermal is the alert log narrowed
-// to these. Matches the historian's THERMAL_ALERT_KEYS.
-const THERMAL_ALERT_KEYS = ["thermalThrottle", "thermalShutdown", "powerSupplyThermalThrottle"];
+import { THERMAL_ALERT_KEYS } from "@core/alertDefinitions";
 
 export interface ApiReply {
   status: number;
@@ -65,6 +63,17 @@ export async function routeApiRequest(
 
   if (url.pathname === "/api/outages") {
     return { status: 200, body: { events: await store.readOutages(now.getTime()) } };
+  }
+
+  if (url.pathname === "/api/outages/reports") {
+    const windowMs = reportWindowMs(url.searchParams.get("days"));
+    return {
+      status: 200,
+      body: {
+        reports: await store.readReports(now.getTime(), windowMs),
+        historySinceMs: await store.readReportHistorySince(now.getTime()),
+      },
+    };
   }
 
   if (url.pathname === "/api/radio") {

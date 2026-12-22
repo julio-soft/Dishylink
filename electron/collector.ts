@@ -23,7 +23,14 @@ let handleRequest: NodeHandler | null = null;
 let subscribeToAlerts: ((listener: AlertListener) => () => void) | null = null;
 let subscribeToThroughput: ((listener: ThroughputListener) => () => void) | null = null;
 let enableLiveThroughput: ((enabled: boolean) => void) | null = null;
+let saveRecorder: (() => void) | null = null;
 let chargeLanBytes: ((bytes: { receivedBytes: number; sentBytes: number }) => void) | null = null;
+let routerListedByDish: (() => boolean) | null = null;
+
+/** Whether the dish currently lists a router. False until the recorder has heard. */
+export function isRouterListedByDish(): boolean {
+  return routerListedByDish?.() ?? false;
+}
 
 export function recordProxiedLanBytes(bytes: { receivedBytes: number; sentBytes: number }): void {
   chargeLanBytes?.(bytes);
@@ -44,19 +51,27 @@ export async function startCollector(rendererRoot: string): Promise<void> {
   // The recorder dials the router with no window open, so it reads the same
   // preference the window edits rather than the default it was built with.
   historian.setRouterAddressReader(() => preferences().routerAddress);
+  historian.setDishAddressReader(() => preferences().dishAddress);
   // A device that spends its data allowance is paused from here, through the
   // account session this process holds. The recorder decides; only main can send.
   historian.setDevicePauser((clientId, paused) => pauseDevice(clientId, paused));
   historian.setAccountSessionReader(() => accountSignedIn());
   historian.setHostIdentityReader(() => hostIdentity());
   chargeLanBytes = historian.recordSelfTraffic;
+  saveRecorder = historian.saveBeforeExit;
   handleRequest = historian.handleRequest;
   subscribeToAlerts = historian.onAlertTransitions;
   subscribeToThroughput = historian.onThroughput;
   enableLiveThroughput = historian.setLiveThroughputEnabled;
+  routerListedByDish = historian.isRouterListedByDish;
   // Last: the first poll can reach a rule that owes a pause, and the pauser above
   // is what sends it.
   historian.start();
+}
+
+/** Save what the recorder holds only in memory, as the app quits. */
+export function saveCollector(): void {
+  saveRecorder?.();
 }
 
 /**
